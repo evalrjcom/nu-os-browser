@@ -16,12 +16,13 @@
 <div class="bar">
 <label>Media <select id="kind"><option value="fda">Floppy IMG</option><option value="cdrom">Live CD ISO</option><option value="hda">Hard disk RAW</option></select></label>
 <label>Local image <input type="file" id="media" accept=".img,.iso,.raw,.bin"></label>
-<button id="default">Use bundled image</button>
+<button id="default">Boot bundled KolibriOS</button>
+<a href="./images/kolibri.img" download="nu-os-kolibri.img">Download customized IMG</a>
 <button id="boot">Boot / replace VM</button>
 <button id="reset" data-vm>Reset</button><button id="pause" data-vm>Pause / resume</button>
 </div>
 <div class="bar"><label>Scale <select id="scale"><option>0.5</option><option selected>1</option><option>1.5</option><option>2</option></select></label><button id="full">Fullscreen</button><button id="save" data-vm>Save state</button><label>Restore state <input id="restore" data-vm type="file" accept=".bin"></label></div>
-<p id="status" role="status">Ready. Boot the bundled floppy or select local media.</p>
+<p id="status" role="status">Loading customized KolibriOS image…</p>
 <div id="viewport"><div id="screen"><div></div><canvas></canvas></div></div>
 </section>
 <section class="panel"><h2>Image inspection</h2><p>Files remain in your browser. A matching digest establishes equality to the reference, not trust in the reference.</p>
@@ -45,7 +46,7 @@ async function inspect(b){const hash=await sha(b), u=new Uint8Array(b), expected
 function net(){ $("network").textContent="Host browser: "+(navigator.onLine?"online indicator":"offline indicator")+" | "+(vm?vm.relayConfigured?"Relay configured; connection unverified":"No external relay configured":"VM not booted");}
 function download(b,name){const url=URL.createObjectURL(new Blob([b]));const a=document.createElement("a");a.href=url;a.download=name;a.click();setTimeout(()=>URL.revokeObjectURL(url),30000);}
 $("inspect").onclick=()=>action(async()=>inspect(await mediaBytes()));
-$("default").onclick=()=>action(async()=>{$("media").value="";$("expected").value="";$("kind").value=(await getManifest()).kind;});
+$("default").onclick=async()=>{await action(async()=>{$("media").value="";$("expected").value="";$("kind").value=(await getManifest()).kind;});if(!busy)$("boot").click();};
 $("media").onchange=()=>{$("expected").value="";const n=$("media").files[0]?.name.toLowerCase()||"";if(n.endsWith(".iso"))$("kind").value="cdrom";else if(n.endsWith(".raw"))$("kind").value="hda";};
 $("boot").onclick=()=>action(async()=>{
  const b=await mediaBytes();if(!await inspect(b))throw Error("Image digest mismatch; boot blocked");
@@ -71,6 +72,8 @@ $("save").onclick=()=>action(async()=>{const was=running;await vm.stop();try{dow
 $("restore").onchange=()=>action(async()=>{const f=$("restore").files[0];if(!f)return;if(f.size>256*1024*1024)throw Error("Snapshot exceeds 256 MiB");if(!confirm("Restore a trusted snapshot from the same v86 build, memory settings and original disk?"))return;await vm.stop();await vm.restore_state(await f.arrayBuffer());await vm.run();status("Snapshot restored");$("restore").value="";});
 $("clear").onclick=()=>$("log").textContent="";
 window.addEventListener("online",net);window.addEventListener("offline",net);window.addEventListener("unhandledrejection",e=>status("Runtime error: "+String(e.reason)));net();controls();
+// Boot the packaged image by default; local media remain optional.
+window.addEventListener("load", async()=>{try{const m=await getManifest();$("kind").value=m.kind;$("boot").click();}catch(e){status("Bundled KolibriOS unavailable: "+e.message+". Check the build artifact or Pages deployment.");}});
 </script>
 </body>
 </html>
