@@ -1,0 +1,76 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>NU-OS Browser</title>
+<style>
+:root{color-scheme:dark;font:15px system-ui;background:#10151c;color:#e5eaf0}*{box-sizing:border-box}body{margin:0}header,main{max-width:1200px;margin:auto;padding:18px}header{border-bottom:1px solid #35404d}h1{font-size:24px;margin:0}h2{font-size:16px}small,p{color:#aab8c7}button,input,select{font:inherit;padding:8px;background:#202b38;color:inherit;border:1px solid #465467;border-radius:6px;max-width:100%}button{cursor:pointer}button:disabled{opacity:.45;cursor:default}.bar{display:flex;flex-wrap:wrap;align-items:center;gap:8px;margin:12px 0}.panel{border:1px solid #35404d;border-radius:10px;padding:14px;margin-bottom:14px}#viewport{overflow:auto;background:#000;min-height:240px;padding:8px}#screen{width:max-content;min-width:1px}#screen>div{white-space:pre;font:14px monospace;line-height:14px}canvas{display:none;image-rendering:pixelated}pre{white-space:pre-wrap;overflow:auto;max-height:240px;overflow-wrap:anywhere;font:12px monospace}#hex{white-space:pre;overflow-wrap:normal}label{display:inline-flex;gap:6px;align-items:center;flex-wrap:wrap}#expected{width:min(100%,580px)}#viewport:fullscreen{display:flex;align-items:center;justify-content:center}a{color:#92c5ff}
+</style>
+<script src="./runtime/libv86.js"></script>
+</head>
+<body>
+<header><h1>NU-OS Browser</h1><small>KolibriOS / x86 virtual workstation</small></header>
+<main>
+<section class="panel">
+<div class="bar">
+<label>Media <select id="kind"><option value="fda">Floppy IMG</option><option value="cdrom">Live CD ISO</option><option value="hda">Hard disk RAW</option></select></label>
+<label>Local image <input type="file" id="media" accept=".img,.iso,.raw,.bin"></label>
+<button id="default">Use bundled image</button>
+<button id="boot">Boot / replace VM</button>
+<button id="reset" data-vm>Reset</button><button id="pause" data-vm>Pause / resume</button>
+</div>
+<div class="bar"><label>Scale <select id="scale"><option>0.5</option><option selected>1</option><option>1.5</option><option>2</option></select></label><button id="full">Fullscreen</button><button id="save" data-vm>Save state</button><label>Restore state <input id="restore" data-vm type="file" accept=".bin"></label></div>
+<p id="status" role="status">Ready. Boot the bundled floppy or select local media.</p>
+<div id="viewport"><div id="screen"><div></div><canvas></canvas></div></div>
+</section>
+<section class="panel"><h2>Image inspection</h2><p>Files remain in your browser. A matching digest establishes equality to the reference, not trust in the reference.</p>
+<div class="bar"><button id="inspect">Inspect selected media</button><input id="expected" placeholder="Optional trusted SHA-256 (64 hex characters)" aria-label="Expected SHA-256"></div><pre id="digest"></pre><pre id="hex"></pre></section>
+<section class="panel"><h2>Network</h2><p id="network"></p><label>Optional authorized WebSocket relay <input id="relay" placeholder="wss://your-relay.example" type="url"></label><p>Leave blank for offline use. Relay changes apply at next boot. No public relay is assumed; a configured relay is not proof of connectivity. Guest DHCP and driver support are required.</p></section>
+<section class="panel"><h2>Launcher / serial COM1</h2><button id="clear">Clear log</button><pre id="log" aria-label="Console log"></pre><small>Guest output appears only if software writes to COM1.</small></section>
+</main>
+<script>
+"use strict";
+const $=id=>document.getElementById(id);
+let vm=null, ready=false, busy=false, running=false, manifest=null;
+const cap=80*1024*1024;
+function log(s){const el=$("log");el.textContent=(el.textContent+s).slice(-65536);el.scrollTop=el.scrollHeight;}
+function status(s){$("status").textContent=s;log("\n"+s+"\n");}
+function controls(){document.querySelectorAll("[data-vm]").forEach(el=>el.disabled=!ready||busy);$("boot").disabled=busy;}
+async function action(fn){if(busy)return;busy=true;controls();try{await fn();}catch(e){status("Error: "+e.message);}finally{busy=false;controls();}}
+async function getManifest(){if(!manifest){const r=await fetch("./images/manifest.json",{cache:"no-store"});if(!r.ok)throw Error("Image manifest unavailable");manifest=await r.json();}return manifest;}
+async function mediaBytes(){const file=$("media").files[0];if(file){if(file.size>cap)throw Error("Image exceeds 80 MiB");return file.arrayBuffer();}const m=await getManifest();if($("kind").value!==m.kind)throw Error("Select a local image for this media type");const r=await fetch("./images/kolibri."+ (m.kind==="cdrom"?"iso":"img"));if(!r.ok)throw Error("Bundled image unavailable: "+r.status);const b=await r.arrayBuffer();if(b.byteLength>cap)throw Error("Image exceeds limit");return b;}
+async function sha(b){if(!crypto.subtle)throw Error("Use HTTPS or localhost for Web Crypto");return Array.from(new Uint8Array(await crypto.subtle.digest("SHA-256",b)),x=>x.toString(16).padStart(2,"0")).join("");}
+async function inspect(b){const hash=await sha(b), u=new Uint8Array(b), expected=$("expected").value.trim().toLowerCase()||(!$("media").files.length?(await getManifest()).sha256:"");if(expected&&!/^[a-f0-9]{64}$/.test(expected))throw Error("Invalid expected digest");const result=expected?(expected===hash?"MATCH":"MISMATCH"):"No reference supplied";$("digest").textContent=b.byteLength+" bytes\nSHA-256: "+hash+"\n"+result+"\nBoot signature: "+(u[510]===85&&u[511]===170?"55 AA present":"not present")+"\nISO PVD signature: "+(String.fromCharCode(...u.slice(32769,32774))==="CD001"?"CD001 present":"not present");let rows=[];for(let i=0;i<Math.min(512,u.length);i+=16){const a=Array.from(u.slice(i,i+16));rows.push(i.toString(16).padStart(8,"0")+"  "+a.map(x=>x.toString(16).padStart(2,"0")).join(" ").padEnd(47)+"  "+a.map(x=>x>=32&&x<127?String.fromCharCode(x):".").join(""));}$("hex").textContent=rows.join("\n");return !expected||expected===hash;}
+function net(){ $("network").textContent="Host browser: "+(navigator.onLine?"online indicator":"offline indicator")+" | "+(vm?vm.relayConfigured?"Relay configured; connection unverified":"No external relay configured":"VM not booted");}
+function download(b,name){const url=URL.createObjectURL(new Blob([b]));const a=document.createElement("a");a.href=url;a.download=name;a.click();setTimeout(()=>URL.revokeObjectURL(url),30000);}
+$("inspect").onclick=()=>action(async()=>inspect(await mediaBytes()));
+$("default").onclick=()=>action(async()=>{$("media").value="";$("expected").value="";$("kind").value=(await getManifest()).kind;});
+$("media").onchange=()=>{$("expected").value="";const n=$("media").files[0]?.name.toLowerCase()||"";if(n.endsWith(".iso"))$("kind").value="cdrom";else if(n.endsWith(".raw"))$("kind").value="hda";};
+$("boot").onclick=()=>action(async()=>{
+ const b=await mediaBytes();if(!await inspect(b))throw Error("Image digest mismatch; boot blocked");
+ const relay=$("relay").value.trim();if(relay){const u=new URL(relay);if(u.protocol!=="wss:"||u.username||u.password)throw Error("Use a credential-free wss:// relay URL");}
+ const C=window.V86||window.V86Starter;if(!C)throw Error("v86 runtime failed to load");
+ if(vm){ready=false;await vm.destroy();vm=null;}
+ $("screen").replaceChildren(document.createElement("div"),document.createElement("canvas"));
+ const kind=$("kind").value;
+ const options={wasm_path:"./runtime/v86.wasm",memory_size:64*1024*1024,vga_memory_size:8*1024*1024,screen_container:$("screen"),bios:{url:"./runtime/seabios.bin"},vga_bios:{url:"./runtime/vgabios.bin"},autostart:false,boot_order:{fda:0x213,cdrom:0x123,hda:0x132}[kind],[kind]:{buffer:b}};
+ if(relay)options.network_relay_url=relay;
+ vm=new C(options);vm.relayConfigured=Boolean(relay);net();
+ const current=vm;status("Initializing emulator...");
+ current.add_listener("serial0-output-byte",byte=>{if(current===vm)log(String.fromCharCode(byte));});
+ current.add_listener("emulator-ready",async()=>{if(current!==vm)return;try{ready=true;current.screen_set_scale(Number($("scale").value),Number($("scale").value));await current.run();running=true;status("VM running");}catch(e){status(e.message);}controls();});
+ current.add_listener("emulator-started",()=>{if(current===vm)running=true;});
+ current.add_listener("emulator-stopped",()=>{if(current===vm)running=false;});
+});
+$("reset").onclick=()=>action(async()=>{await vm.restart();status("Reset requested");});
+$("pause").onclick=()=>action(async()=>{if(running){await vm.stop();running=false;status("Paused");}else{await vm.run();running=true;status("Running");}});
+$("scale").onchange=()=>{if(ready)vm.screen_set_scale(Number($("scale").value),Number($("scale").value));};
+$("full").onclick=()=>action(async()=>{if(document.fullscreenElement)await document.exitFullscreen();else if($("viewport").requestFullscreen)await $("viewport").requestFullscreen();else throw Error("Fullscreen unavailable on this browser");});
+$("save").onclick=()=>action(async()=>{const was=running;await vm.stop();try{download(await vm.save_state(),"nu-os-state.bin");status("Snapshot saved");}finally{if(was)await vm.run();}});
+$("restore").onchange=()=>action(async()=>{const f=$("restore").files[0];if(!f)return;if(f.size>256*1024*1024)throw Error("Snapshot exceeds 256 MiB");if(!confirm("Restore a trusted snapshot from the same v86 build, memory settings and original disk?"))return;await vm.stop();await vm.restore_state(await f.arrayBuffer());await vm.run();status("Snapshot restored");$("restore").value="";});
+$("clear").onclick=()=>$("log").textContent="";
+window.addEventListener("online",net);window.addEventListener("offline",net);window.addEventListener("unhandledrejection",e=>status("Runtime error: "+String(e.reason)));net();controls();
+</script>
+</body>
+</html>
