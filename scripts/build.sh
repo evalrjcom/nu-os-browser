@@ -68,7 +68,10 @@ iso=dist/images/kolibri.iso
 rm -f "$iso"
 xorriso -indev .cache/original.iso -report_el_torito plain
 # Use a visible boot image instead of attempting to replay the hidden loader.
+# -joliet on: xorriso omits Joliet by default, leaving only upper-cased/mangled
+# ISO 9660 names for guests that do not read Rock Ridge.
 xorriso -indev .cache/original.iso -outdev "$iso" \
+  -joliet on \
   -map .cache/netsurf-cd /netsurf -map overlay/NUOS /NUOS \
   -map "$img" /nuosboot.img \
   -boot_image any discard \
@@ -82,6 +85,16 @@ grep -E 'El Torito boot img.*BIOS.*y' .cache/boot-report.txt
 rm -f .cache/verify-netsurf
 xorriso -osirrox on -indev "$iso" -extract /netsurf/netsurf .cache/verify-netsurf
 cmp .cache/netsurf-cd/netsurf .cache/verify-netsurf
+# Fail the build if the Joliet descriptor (type 2 + CD001) is missing.
+python3 - <<'PY'
+with open('dist/images/kolibri.iso','rb') as f:
+    f.seek(16*2048)
+    for _ in range(16):
+        d=f.read(2048)
+        assert d[1:6]==b'CD001' and d[0]!=255, 'ISO has no Joliet descriptor'
+        if d[0]==2 and d[88:91] in (b'%/@',b'%/C',b'%/E'): break
+    else: raise SystemExit('ISO has no Joliet descriptor')
+PY
 fetch https://api.github.com/repos/copy/v86/releases/tags/latest .cache/v86-release.json
 for f in libv86.js v86.wasm; do
   url=$(jq -er --arg f "$f" '.assets[] | select(.name==$f) | .browser_download_url' .cache/v86-release.json)

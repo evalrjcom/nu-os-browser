@@ -47,7 +47,7 @@ Upload custom.img in the launcher.
 curl -fL https://builds.kolibrios.org/ci/0.7.7.0-9262-g11397828/en_US/kolibrios-0.7.7.0-9262-g11397828-en_US.iso -o original.iso
 echo 'aa3a8ac25956eac90be90cf27084f80e16c03f133929f3ddbb1678c2022cadbf  original.iso' | sha256sum -c -
 xorriso -indev original.iso -report_el_torito plain
-xorriso -indev original.iso -outdev custom.iso -map overlay/NUOS /NUOS -boot_image any replay
+xorriso -indev original.iso -outdev custom.iso -joliet on -map overlay/NUOS /NUOS -boot_image any replay
 xorriso -indev custom.iso -report_el_torito plain
 ```
 Use a new output filename. ISO files are read-only; if the CD boots an embedded RAM disk, edit the actual embedded image for autorun changes, preserving its boot records. Select CD-ROM and upload custom.iso. To bundle ISO instead of floppy, place it at dist/images/kolibri.iso and change manifest kind to cdrom and sha256 to its digest, then select Use bundled image.
