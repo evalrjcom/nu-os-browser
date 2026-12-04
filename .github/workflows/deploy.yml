@@ -15,7 +15,6 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - uses: actions/configure-pages@v5
       - name: Install image tools
         run: sudo apt-get update && sudo apt-get install -y mtools jq xorriso p7zip-full
       - name: Assemble prebuilt bundle
@@ -36,6 +35,19 @@ jobs:
           curl -fsS http://localhost:8000/index.html > /dev/null
           curl -fsSI http://localhost:8000/runtime/v86.wasm | grep -i 'content-type: application/wasm'
           curl -fsS http://localhost:8000/images/manifest.json
+      - name: Publish standalone customized disk image
+        uses: actions/upload-artifact@v4
+        with:
+          name: nu-os-kolibri-img
+          path: dist/images/kolibri.img
+          if-no-files-found: error
+      - name: Publish complete offline launcher bundle
+        uses: actions/upload-artifact@v4
+        with:
+          name: nu-os-browser-bundle
+          path: dist/
+          include-hidden-files: true
+          if-no-files-found: error
       - uses: actions/upload-pages-artifact@v3
         with:
           path: dist
@@ -46,6 +58,7 @@ jobs:
       name: github-pages
       url: ${{ steps.deployment.outputs.page_url }}
     steps:
+      - uses: actions/configure-pages@v5
       - name: Deploy
         id: deployment
         uses: actions/deploy-pages@v4
