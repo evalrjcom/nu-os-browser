@@ -35,6 +35,12 @@ jobs:
           curl -fsS http://localhost:8000/index.html > /dev/null
           curl -fsSI http://localhost:8000/runtime/v86.wasm | grep -i 'content-type: application/wasm'
           curl -fsS http://localhost:8000/images/manifest.json
+      - name: Publish NetSurf Live CD ISO
+        uses: actions/upload-artifact@v4
+        with:
+          name: nu-os-netsurf-iso
+          path: dist/images/kolibri.iso
+          if-no-files-found: error
       - name: Publish standalone customized disk image
         uses: actions/upload-artifact@v4
         with:
