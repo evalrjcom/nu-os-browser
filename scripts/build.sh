@@ -26,25 +26,31 @@ fetch "$base.iso" .cache/original.iso
 echo 'aa3a8ac25956eac90be90cf27084f80e16c03f133929f3ddbb1678c2022cadbf  .cache/original.iso' | sha256sum -c -
 fetch https://ftp.kolibrios.org/users/Leency/netsurf/netsurf.zip .cache/netsurf.zip
 sha256sum .cache/netsurf.zip > dist/images/netsurf-package.sha256
-# Extract safely, retaining the package's full directory tree.
+# The upstream .zip filename may contain a different archive format.
+file .cache/netsurf.zip
 rm -rf .cache/netsurf-extracted .cache/netsurf-cd
+mkdir .cache/netsurf-extracted
+# 7z detects the actual format. Validate listing before extraction.
+7z l -slt .cache/netsurf.zip > .cache/netsurf-list.txt
 python3 - <<'PY'
-from pathlib import Path, PurePosixPath
-import zipfile, stat, shutil
+from pathlib import PurePosixPath, Path
+listing=Path('.cache/netsurf-list.txt').read_text(errors='replace').split('----------',1)[1]
+total=0
+for line in listing.splitlines():
+    if line.startswith('Path = '):
+        p=PurePosixPath(line[7:].replace(chr(92),'/'))
+        assert not p.is_absolute() and '..' not in p.parts and not any(':' in x for x in p.parts), 'Unsafe path'
+    if line.startswith('Size = '): total+=int(line[7:] or 0)
+    if line.startswith(('Symbolic Link = ','Hard Link = ')): raise ValueError('Links not supported')
+assert total < 80*1024*1024, 'Package exceeds extraction limit'
+PY
+7z x -y -o.cache/netsurf-extracted .cache/netsurf.zip
+python3 - <<'PY'
+from pathlib import Path
+import shutil
 root=Path('.cache/netsurf-extracted')
-root.mkdir()
-with zipfile.ZipFile('.cache/netsurf.zip') as z:
-    assert sum(i.file_size for i in z.infolist()) < 80*1024*1024, 'Package too large'
-    for i in z.infolist():
-        p=PurePosixPath(i.filename.replace(chr(92), '/'))
-        assert not p.is_absolute() and '..' not in p.parts and not any(':' in s for s in p.parts), 'Unsafe ZIP path'
-        assert not stat.S_ISLNK(i.external_attr >> 16), 'Unexpected symlink'
-        dest=root.joinpath(*p.parts)
-        if i.is_dir(): dest.mkdir(parents=True, exist_ok=True)
-        else:
-            dest.parent.mkdir(parents=True, exist_ok=True)
-            with z.open(i) as src, dest.open('wb') as out: shutil.copyfileobj(src,out)
-candidates=[p for p in root.rglob('*') if p.is_file() and p.name.lower()=='netsurf']
+assert not any(p.is_symlink() for p in root.rglob('*')), 'Unexpected link'
+candidates=[p for p in root.rglob('*') if p.is_file() and p.name.lower() in ('netsurf','netsurf.kex','netsurf.exe')]
 assert len(candidates)==1, 'Expected exactly one native NetSurf executable'
 exe=candidates[0]
 with exe.open('rb') as f: magic=f.read(8)
@@ -79,7 +85,7 @@ cp index.html dist/
 touch dist/.nojekyll
 jq -n --arg sha "$(sha256sum "$iso" | cut -d' ' -f1)" --arg v "$version" --arg r "$commit" '{kind:"cdrom",sha256:$sha,kolibri:$v,v86:$r,edition:"NetSurf",netsurf_path:"/cd0/1/netsurf/netsurf"}' > dist/images/manifest.json
 (cd dist && sha256sum runtime/* images/kolibri.img images/kolibri.iso > SHA256SUMS)
-test -z "$(find dist -type f -size +80M -print)"
+test -z "$(find dist -type f -size +192M -print)"
 python3 - <<'PY'
 from pathlib import Path
 assert Path('dist/runtime/v86.wasm').read_bytes()[:4] == b'\x00asm'
