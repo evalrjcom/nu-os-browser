@@ -1,0 +1,51 @@
+name: Build and deploy NU-OS
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+concurrency:
+  group: pages
+  cancel-in-progress: false
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/configure-pages@v5
+      - name: Install image tools
+        run: sudo apt-get update && sudo apt-get install -y mtools jq xorriso p7zip-full
+      - name: Assemble prebuilt bundle
+        run: bash scripts/build.sh
+      - name: Check launcher JavaScript and local HTTP
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+          import re
+          html = Path('dist/index.html').read_text()
+          Path('/tmp/launcher.js').write_text(re.findall(r'<script>(.*?)</script>', html, re.S)[0])
+          PY
+          node --check /tmp/launcher.js
+          python3 -m http.server 8000 --directory dist > /tmp/nu-os-http.log 2>&1 &
+          server=$!
+          trap 'kill "$server" || true' EXIT
+          sleep 2
+          curl -fsS http://localhost:8000/index.html > /dev/null
+          curl -fsSI http://localhost:8000/runtime/v86.wasm | grep -i 'content-type: application/wasm'
+          curl -fsS http://localhost:8000/images/manifest.json
+      - uses: actions/upload-pages-artifact@v3
+        with:
+          path: dist
+  deploy:
+    needs: build
+    runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - name: Deploy
+        id: deployment
+        uses: actions/deploy-pages@v4
