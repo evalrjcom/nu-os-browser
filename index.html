@@ -10,19 +10,20 @@
 <script src="./runtime/libv86.js"></script>
 </head>
 <body>
-<header><h1>NU-OS Browser</h1><small>KolibriOS / x86 virtual workstation</small></header>
+<header><h1>NU-OS Browser</h1><small>KolibriOS + NetSurf / x86 virtual workstation</small></header>
 <main>
 <section class="panel">
 <div class="bar">
-<label>Media <select id="kind"><option value="fda">Floppy IMG</option><option value="cdrom">Live CD ISO</option><option value="hda">Hard disk RAW</option></select></label>
+<label>Media <select id="kind"><option value="fda">Floppy IMG</option><option value="cdrom" selected>NetSurf Live CD ISO</option><option value="hda">Hard disk RAW</option></select></label>
 <label>Local image <input type="file" id="media" accept=".img,.iso,.raw,.bin"></label>
 <button id="default">Boot bundled KolibriOS</button>
-<a href="./images/kolibri.img" download="nu-os-kolibri.img">Download customized IMG</a>
+<a href="./images/kolibri.iso" download="nu-os-netsurf.iso">Download NetSurf ISO</a>
 <button id="boot">Boot / replace VM</button>
 <button id="reset" data-vm>Reset</button><button id="pause" data-vm>Pause / resume</button>
 </div>
 <div class="bar"><label>Scale <select id="scale"><option>0.5</option><option selected>1</option><option>1.5</option><option>2</option></select></label><button id="full">Fullscreen</button><button id="save" data-vm>Save state</button><label>Restore state <input id="restore" data-vm type="file" accept=".bin"></label></div>
-<p id="status" role="status">Loading customized KolibriOS image…</p>
+<p id="status" role="status">Loading KolibriOS NetSurf Edition…</p>
+<p>NetSurf Edition: in the guest file manager open /cd0/1/netsurf/netsurf. If the port requires writable storage, copy the entire netsurf folder to a writable guest disk first. No guest download is needed.</p>
 <div id="viewport"><div id="screen"><div></div><canvas></canvas></div></div>
 </section>
 <section class="panel"><h2>Image inspection</h2><p>Files remain in your browser. A matching digest establishes equality to the reference, not trust in the reference.</p>
