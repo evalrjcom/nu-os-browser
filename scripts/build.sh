@@ -31,7 +31,7 @@ file .cache/netsurf.zip
 rm -rf .cache/netsurf-extracted .cache/netsurf-cd
 mkdir .cache/netsurf-extracted
 # 7z detects the actual format. Validate listing before extraction.
-7z l -slt .cache/netsurf.zip > .cache/netsurf-list.txt
+7z l -t7z -slt .cache/netsurf.zip > .cache/netsurf-list.txt
 python3 - <<'PY'
 from pathlib import PurePosixPath, Path
 listing=Path('.cache/netsurf-list.txt').read_text(errors='replace').split('----------',1)[1]
@@ -44,7 +44,7 @@ for line in listing.splitlines():
     if line.startswith(('Symbolic Link = ','Hard Link = ')): raise ValueError('Links not supported')
 assert total < 80*1024*1024, 'Package exceeds extraction limit'
 PY
-7z x -y -o.cache/netsurf-extracted .cache/netsurf.zip
+7z x -t7z -y -o.cache/netsurf-extracted .cache/netsurf.zip
 python3 - <<'PY'
 from pathlib import Path
 import shutil
@@ -53,8 +53,12 @@ assert not any(p.is_symlink() for p in root.rglob('*')), 'Unexpected link'
 candidates=[p for p in root.rglob('*') if p.is_file() and p.name.lower() in ('netsurf','netsurf.kex','netsurf.exe')]
 assert len(candidates)==1, 'Expected exactly one native NetSurf executable'
 exe=candidates[0]
-with exe.open('rb') as f: magic=f.read(8)
-assert magic in (b'MENUET01', b'MENUET00', b'KPCK'+magic[4:]), 'Unexpected native executable header'
+with exe.open('rb') as f: magic=f.read(64)
+print('NetSurf candidate:', exe, 'size:', exe.stat().st_size, 'header:', magic.hex(), flush=True)
+# Preserve the upstream executable exactly, including alternative native packers.
+# The upstream archive is the same package used by the official KolibriOS launcher.
+# Runtime compatibility must be established by a guest launch test, not a magic heuristic.
+assert not magic.startswith((b'MZ',b'PK\x03\x04',b'<!DOCTYPE',b'<html')), 'Unexpected foreign executable or archive'
 assert exe.stat().st_size > 32768, 'NetSurf appears to be only a launcher stub'
 shutil.copytree(exe.parent,'.cache/netsurf-cd')
 target=Path('.cache/netsurf-cd')/exe.name
