@@ -58,7 +58,7 @@ print('NetSurf candidate:', exe, 'size:', exe.stat().st_size, 'header:', magic.h
 # Preserve the upstream executable exactly, including alternative native packers.
 # The upstream archive is the same package used by the official KolibriOS launcher.
 # Runtime compatibility must be established by a guest launch test, not a magic heuristic.
-assert not magic.startswith((b'MZ',b'PK\x03\x04',b'<!DOCTYPE',b'<html')), 'Unexpected foreign executable or archive'
+assert magic[:8] in (b'MENUET00',b'MENUET01',b'MENUET02') or magic[:4]==b'KPCK', 'Unexpected native executable header'
 assert exe.stat().st_size > 32768, 'NetSurf appears to be only a launcher stub'
 shutil.copytree(exe.parent,'.cache/netsurf-cd')
 target=Path('.cache/netsurf-cd')/exe.name
@@ -67,8 +67,17 @@ PY
 iso=dist/images/kolibri.iso
 rm -f "$iso"
 xorriso -indev .cache/original.iso -report_el_torito plain
-xorriso -indev .cache/original.iso -outdev "$iso" -map .cache/netsurf-cd /netsurf -map overlay/NUOS /NUOS -boot_image any replay
-xorriso -indev "$iso" -report_el_torito plain
+# Use a visible boot image instead of attempting to replay the hidden loader.
+xorriso -indev .cache/original.iso -outdev "$iso" \
+  -map .cache/netsurf-cd /netsurf -map overlay/NUOS /NUOS \
+  -map "$img" /nuosboot.img \
+  -boot_image any discard \
+  -boot_image any bin_path=/nuosboot.img \
+  -boot_image any cat_path=/nuosboot.cat \
+  -boot_image any emul_type=diskette
+xorriso -indev "$iso" -report_el_torito plain > .cache/boot-report.txt
+cat .cache/boot-report.txt
+grep -E 'El Torito boot img.*BIOS.*y' .cache/boot-report.txt
 # Re-extract executable and compare bytes: never publish a stub as NetSurf.
 rm -f .cache/verify-netsurf
 xorriso -osirrox on -indev "$iso" -extract /netsurf/netsurf .cache/verify-netsurf
@@ -87,7 +96,7 @@ for f in seabios.bin vgabios.bin; do
 done
 cp index.html dist/
 touch dist/.nojekyll
-jq -n --arg sha "$(sha256sum "$iso" | cut -d' ' -f1)" --arg v "$version" --arg r "$commit" '{kind:"cdrom",sha256:$sha,kolibri:$v,v86:$r,edition:"NetSurf",netsurf_path:"/cd0/1/netsurf/netsurf"}' > dist/images/manifest.json
+jq -n --arg sha "$(sha256sum "$iso" | cut -d' ' -f1)" --arg v "$version" --arg r "$commit" --arg floppy_sha "$(sha256sum "$img" | cut -d' ' -f1)" '{kind:"cdrom",sha256:$sha,floppy_sha256:$floppy_sha,kolibri:$v,v86:$r,edition:"NetSurf",netsurf_path:"/cd0/1/netsurf/netsurf"}' > dist/images/manifest.json
 (cd dist && sha256sum runtime/* images/kolibri.img images/kolibri.iso > SHA256SUMS)
 test -z "$(find dist -type f -size +192M -print)"
 python3 - <<'PY'
