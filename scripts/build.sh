@@ -1,12 +1,37 @@
 #!/usr/bin/env bash
 set -euo pipefail
 cd "$(dirname "$0")/.."
+die(){ echo "ERROR: $*" >&2; exit 1; }
+# CHANGED v1.1.0: VERSION is the single source of truth. This script injects it into
+# index.html and manifest.json and REFUSES to build if README.md or the guest README still
+# carry another version, so docs can never go stale silently.
+nuos_ver=$(tr -d '[:space:]' < VERSION)
+[[ $nuos_ver =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || die "VERSION must look like 1.2.3 (got '$nuos_ver')"
+grep -qF "NU-OS Browser v$nuos_ver" README.md || die "README.md title is not 'NU-OS Browser v$nuos_ver'"
+grep -qF "NU-OS BROWSER v$nuos_ver" overlay/NUOS/README.TXT || die "overlay/NUOS/README.TXT header is not 'NU-OS BROWSER v$nuos_ver'"
+echo "NU-OS Browser build v$nuos_ver"
+# CHANGED v1.1.0: fail early with a clear message instead of a mid-build 'command not found'
+for t in curl jq sha256sum mdir mcopy mmd xorriso 7z python3 cmp; do command -v "$t" >/dev/null || die "missing tool: $t"; done
+# CHANGED v1.1.0: start from a clean dist/ so a local rebuild can never publish stale files
+rm -rf dist
 mkdir -p .cache dist/runtime dist/images
 version=0.7.7.0-9262-g11397828
 base="https://builds.kolibrios.org/ci/$version/en_US/kolibrios-$version-en_US"
-fetch(){ curl --fail --location --retry 3 --proto '=https' --output "$2" "$1"; }
-fetch "$base.img" .cache/original.img
-echo 'bb2f22cdc0eb707227769ecbbd6157d68ef2602810559e887a171e02df6eeba6  .cache/original.img' | sha256sum -c -
+# CHANGED v1.1.0: connect/total timeouts (a hung server used to stall the job until the runner
+# limit), https-only redirects, and the GitHub token (when provided) only ever sent to api.github.com
+fetch(){
+  local args=(--fail --location --silent --show-error --retry 3 --retry-connrefused --connect-timeout 20 --max-time 900 --proto '=https' --proto-redir '=https')
+  if [[ "$1" == https://api.github.com/* && -n "${GITHUB_TOKEN:-}" ]]; then args+=(-H "Authorization: Bearer $GITHUB_TOKEN"); fi
+  curl "${args[@]}" --output "$2" "$1"
+}
+# CHANGED v1.1.0: reuse a cached download only when its digest already matches; otherwise
+# download and verify. Lets CI cache the ~100 MB upstream files safely.
+fetch_verified(){
+  if [[ -f "$2" ]] && echo "$3  $2" | sha256sum -c --status - 2>/dev/null; then echo "cached: $2"; return; fi
+  fetch "$1" "$2"
+  echo "$3  $2" | sha256sum -c -
+}
+fetch_verified "$base.img" .cache/original.img bb2f22cdc0eb707227769ecbbd6157d68ef2602810559e887a171e02df6eeba6
 cp .cache/original.img dist/images/kolibri.img
 img=dist/images/kolibri.img
 mdir -i "$img" ::
@@ -22,12 +47,25 @@ fi
 mdir -i "$img" ::/NUOS
 # NetSurf Edition: preserve the upstream CD boot configuration and bundle the
 # actual native package, not the small online installer.
-fetch "$base.iso" .cache/original.iso
-echo 'aa3a8ac25956eac90be90cf27084f80e16c03f133929f3ddbb1678c2022cadbf  .cache/original.iso' | sha256sum -c -
-fetch https://ftp.kolibrios.org/users/Leency/netsurf/netsurf.zip .cache/netsurf.zip
+fetch_verified "$base.iso" .cache/original.iso aa3a8ac25956eac90be90cf27084f80e16c03f133929f3ddbb1678c2022cadbf
+netsurf_url=https://ftp.kolibrios.org/users/Leency/netsurf/netsurf.zip
+fetch "$netsurf_url" .cache/netsurf.zip
 sha256sum .cache/netsurf.zip > dist/images/netsurf-package.sha256
-# The upstream .zip filename may contain a different archive format.
-file .cache/netsurf.zip
+ns_sha=$(cut -d' ' -f1 dist/images/netsurf-package.sha256)
+# CHANGED v1.1.0: this URL is a mutable upstream file and was previously only RECORDED, never
+# checked, so the shipped executable could change silently between builds. Commit its digest to
+# scripts/netsurf.sha256 to enforce a pin; until then every build prints the digest to pin.
+if [[ -s scripts/netsurf.sha256 ]]; then
+  ns_pin=$(awk 'NF && $1 !~ /^#/ {print $1; exit}' scripts/netsurf.sha256)
+  [[ $ns_sha == "$ns_pin" ]] || die "netsurf.zip sha256 $ns_sha does not match scripts/netsurf.sha256 ($ns_pin); review the upstream change, then update the pin"
+  echo "netsurf.zip matches pinned digest"
+else
+  msg="netsurf.zip is NOT pinned. Observed sha256=$ns_sha. Commit it to scripts/netsurf.sha256 to enforce."
+  echo "::warning title=NetSurf package unpinned::$msg"; echo "WARNING: $msg"
+  [[ -n "${GITHUB_STEP_SUMMARY:-}" ]] && echo "**$msg**" >> "$GITHUB_STEP_SUMMARY" || true
+fi
+# The upstream .zip filename may contain a different archive format (informational only).
+if command -v file >/dev/null; then file .cache/netsurf.zip; fi
 rm -rf .cache/netsurf-extracted .cache/netsurf-cd
 mkdir .cache/netsurf-extracted
 # 7z detects the actual format. Validate listing before extraction.
@@ -66,6 +104,9 @@ if target.name!='netsurf': target.rename(target.with_name('netsurf'))
 PY
 iso=dist/images/kolibri.iso
 rm -f "$iso"
+# CHANGED v1.1.0: El Torito floppy emulation requires an exact standard floppy size; fail here
+# with a clear message instead of an opaque xorriso error (or a CD that silently will not boot).
+[[ $(wc -c < "$img") -eq 1474560 ]] || die "$img is not 1,474,560 bytes (1.44 MB floppy)"
 xorriso -indev .cache/original.iso -report_el_torito plain
 # Use a visible boot image instead of attempting to replay the hidden loader.
 # -joliet on: xorriso omits Joliet by default, leaving only upper-cased/mangled
@@ -80,7 +121,8 @@ xorriso -indev .cache/original.iso -outdev "$iso" \
   -boot_image any emul_type=diskette
 xorriso -indev "$iso" -report_el_torito plain > .cache/boot-report.txt
 cat .cache/boot-report.txt
-grep -E 'El Torito boot img.*BIOS.*y' .cache/boot-report.txt
+# CHANGED v1.1.0: the old pattern 'BIOS.*y' matched any boot entry; require a BIOS-bootable fd1.4 entry
+grep -E 'El Torito boot img +:.*BIOS +y +fd1\.4' .cache/boot-report.txt
 # Re-extract executable and compare bytes: never publish a stub as NetSurf.
 rm -f .cache/verify-netsurf
 xorriso -osirrox on -indev "$iso" -extract /netsurf/netsurf .cache/verify-netsurf
@@ -104,18 +146,37 @@ for f in libv86.js v86.wasm; do
 done
 fetch https://api.github.com/repos/copy/v86/commits/latest .cache/v86-commit.json
 commit=$(jq -er '.sha' .cache/v86-commit.json)
+[[ $commit =~ ^[0-9a-f]{40}$ ]] || die "unexpected v86 commit id: $commit"
 for f in seabios.bin vgabios.bin; do
   fetch "https://raw.githubusercontent.com/copy/v86/$commit/bios/$f" "dist/runtime/$f"
 done
-cp index.html dist/
+# CHANGED v1.1.0: v86 is BSD-2-Clause; the licence text must accompany redistributed copies
+fetch "https://raw.githubusercontent.com/copy/v86/$commit/LICENSE" dist/runtime/LICENSE.v86
+# CHANGED v1.1.0: inject VERSION (index.html carries a __NUOS_VERSION__ placeholder) and make sure
+# none is left behind
+sed "s/__NUOS_VERSION__/$nuos_ver/g" index.html > dist/index.html
+! grep -q '__NUOS_VERSION__' dist/index.html || die "unreplaced version placeholder in dist/index.html"
+grep -qF "v$nuos_ver" dist/index.html || die "version not injected into dist/index.html"
 touch dist/.nojekyll
-jq -n --arg sha "$(sha256sum "$iso" | cut -d' ' -f1)" --arg v "$version" --arg r "$commit" --arg floppy_sha "$(sha256sum "$img" | cut -d' ' -f1)" '{kind:"cdrom",sha256:$sha,floppy_sha256:$floppy_sha,kolibri:$v,v86:$r,edition:"NetSurf",netsurf_path:"/cd0/1/netsurf/netsurf"}' > dist/images/manifest.json
-(cd dist && sha256sum runtime/* images/kolibri.img images/kolibri.iso > SHA256SUMS)
+# CHANGED v1.1.0: manifest also records the launcher version and the NetSurf package digest
+jq -n --arg sha "$(sha256sum "$iso" | cut -d' ' -f1)" --arg v "$version" --arg r "$commit" --arg floppy_sha "$(sha256sum "$img" | cut -d' ' -f1)" --arg nv "$nuos_ver" --arg ns "$ns_sha" '{kind:"cdrom",sha256:$sha,floppy_sha256:$floppy_sha,kolibri:$v,v86:$r,edition:"NetSurf",netsurf_path:"/cd0/1/netsurf/netsurf",nuos:$nv,netsurf_package_sha256:$ns}' > dist/images/manifest.json
+# CHANGED v1.1.0: pointers to upstream sources/licences (a step toward GPL source availability;
+# it is NOT a substitute for shipping the complete corresponding source, see README)
+cat > dist/SOURCES.txt <<SRC
+NU-OS Browser v$nuos_ver - upstream components
+KolibriOS $version (GPLv2): https://git.kolibrios.org/KolibriOS/kolibrios  build: $base.iso
+NetSurf package (see NetSurf/KolibriOS licences): $netsurf_url  sha256: $ns_sha
+v86 $commit (BSD-2-Clause, see runtime/LICENSE.v86): https://github.com/copy/v86
+SRC
+(cd dist && sha256sum index.html SOURCES.txt images/manifest.json runtime/* images/kolibri.img images/kolibri.iso > SHA256SUMS)
 test -z "$(find dist -type f -size +192M -print)"
 python3 - <<'PY'
 from pathlib import Path
 assert Path('dist/runtime/v86.wasm').read_bytes()[:4] == b'\x00asm'
 assert Path('dist/images/kolibri.img').stat().st_size > 512
-assert Path('dist/runtime/seabios.bin').stat().st_size > 0
-assert Path('dist/runtime/vgabios.bin').stat().st_size > 0
+# CHANGED v1.1.0: "> 0" accepted a truncated or error-page download; require plausible sizes
+assert Path('dist/runtime/seabios.bin').stat().st_size >= 65536, 'seabios.bin too small'
+assert Path('dist/runtime/vgabios.bin').stat().st_size >= 16384, 'vgabios.bin too small'
+assert Path('dist/runtime/libv86.js').stat().st_size > 100000, 'libv86.js too small'
+assert Path('dist/images/kolibri.iso').stat().st_size > 1048576, 'kolibri.iso too small'
 PY
