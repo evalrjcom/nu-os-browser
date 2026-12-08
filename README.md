@@ -16,6 +16,7 @@ Open http://localhost:8000/ and click Boot. Build pins the official English Koli
 ## Files
 - VERSION: single source of truth for the release version
 - index.html: launcher, controls, SHA-256 and hex inspection, serial console (contains a `__NUOS_VERSION__` placeholder filled in by the build)
+- scripts/kolibri.pin: pinned KolibriOS nightly version (+ optional digests). Upstream deletes old nightlies; when the build 404s, update `version` from https://www.kolibrios.org/en/download
 - scripts/netsurf.sha256: optional pin for the upstream NetSurf package (see Deploy)
 - scripts/build.sh: download, verify, customize and stage
 - overlay/NUOS/README.TXT: custom guest documentation
@@ -49,8 +50,9 @@ Upload custom.img in the launcher.
 
 ## ISO alternative
 ```sh
-curl -fL https://builds.kolibrios.org/ci/0.7.7.0-9262-g11397828/en_US/kolibrios-0.7.7.0-9262-g11397828-en_US.iso -o original.iso
-echo 'aa3a8ac25956eac90be90cf27084f80e16c03f133929f3ddbb1678c2022cadbf  original.iso' | sha256sum -c -
+v=$(sed -n 's/^version=//p' scripts/kolibri.pin)
+curl -fL "https://builds.kolibrios.org/ci/$v/en_US/kolibrios-$v-en_US.iso" -o original.iso
+sha256sum original.iso   # compare with iso_sha256 in scripts/kolibri.pin or upstream sha256sums.txt
 xorriso -indev original.iso -report_el_torito plain
 xorriso -indev original.iso -outdev custom.iso -joliet on -map overlay/NUOS /NUOS -boot_image any replay
 xorriso -indev custom.iso -report_el_torito plain

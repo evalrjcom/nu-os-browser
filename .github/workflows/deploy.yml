@@ -27,7 +27,7 @@ jobs:
       # their SHA-256 before use. The key follows the pinned Kolibri version in build.sh.
       - name: Read pinned KolibriOS version
         id: kver
-        run: echo "v=$(sed -n 's/^version=//p' scripts/build.sh | head -n1)" >> "$GITHUB_OUTPUT"
+        run: echo "v=$(sed -n 's/^version=//p' scripts/kolibri.pin | head -n1)" >> "$GITHUB_OUTPUT"
       - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
         with:
           path: |

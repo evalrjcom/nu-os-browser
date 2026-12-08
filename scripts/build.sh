@@ -15,14 +15,18 @@ for t in curl jq sha256sum mdir mcopy mmd xorriso 7z python3 cmp; do command -v 
 # CHANGED v1.1.0: start from a clean dist/ so a local rebuild can never publish stale files
 rm -rf dist
 mkdir -p .cache dist/runtime dist/images
-version=0.7.7.0-9262-g11397828
-base="https://builds.kolibrios.org/ci/$version/en_US/kolibrios-$version-en_US"
+# CHANGED v1.1.0: the pin moved to scripts/kolibri.pin (version + optional hashes) because upstream
+# rotates nightlies away; a hard-coded dead URL broke CI with a bare "curl 404"
+pin(){ awk -F= -v k="$1" '$1==k {print $2; exit}' scripts/kolibri.pin; }
+version=$(pin version); [[ -n $version ]] || die "scripts/kolibri.pin has no version"
+dir="https://builds.kolibrios.org/ci/$version/en_US"
+base="$dir/kolibrios-$version-en_US"
 # CHANGED v1.1.0: connect/total timeouts (a hung server used to stall the job until the runner
 # limit), https-only redirects, and the GitHub token (when provided) only ever sent to api.github.com
 fetch(){
   local args=(--fail --location --silent --show-error --retry 3 --retry-connrefused --connect-timeout 20 --max-time 900 --proto '=https' --proto-redir '=https')
   if [[ "$1" == https://api.github.com/* && -n "${GITHUB_TOKEN:-}" ]]; then args+=(-H "Authorization: Bearer $GITHUB_TOKEN"); fi
-  curl "${args[@]}" --output "$2" "$1"
+  curl "${args[@]}" --output "$2" "$1" || die "download failed: $1 (if this is a KolibriOS nightly, upstream may have rotated it: update scripts/kolibri.pin)"
 }
 # CHANGED v1.1.0: reuse a cached download only when its digest already matches; otherwise
 # download and verify. Lets CI cache the ~100 MB upstream files safely.
@@ -31,7 +35,19 @@ fetch_verified(){
   fetch "$1" "$2"
   echo "$3  $2" | sha256sum -c -
 }
-fetch_verified "$base.img" .cache/original.img bb2f22cdc0eb707227769ecbbd6157d68ef2602810559e887a171e02df6eeba6
+# Expected digests: pinned in scripts/kolibri.pin, else (trust-on-first-use) upstream sha256sums.txt.
+img_sha=$(pin img_sha256); iso_sha=$(pin iso_sha256)
+if [[ -z $img_sha || -z $iso_sha ]]; then
+  fetch "$dir/sha256sums.txt" .cache/kolibri-sums.txt
+  sum_for(){ awk -v f="$1" '{n=$2; sub(/^\*/,"",n); if (n==f) {print $1; exit}}' .cache/kolibri-sums.txt; }
+  [[ -n $img_sha ]] || img_sha=$(sum_for "kolibrios-$version-en_US.img")
+  [[ -n $iso_sha ]] || iso_sha=$(sum_for "kolibrios-$version-en_US.iso")
+  [[ $img_sha =~ ^[0-9a-f]{64}$ && $iso_sha =~ ^[0-9a-f]{64}$ ]] || die "could not determine KolibriOS digests; pin them in scripts/kolibri.pin"
+  msg="KolibriOS digests taken from upstream sha256sums.txt, not pinned. Add to scripts/kolibri.pin: img_sha256=$img_sha iso_sha256=$iso_sha"
+  echo "::warning title=KolibriOS unpinned::$msg"; echo "WARNING: $msg"
+  [[ -n "${GITHUB_STEP_SUMMARY:-}" ]] && echo "**$msg**" >> "$GITHUB_STEP_SUMMARY" || true
+fi
+fetch_verified "$base.img" .cache/original.img "$img_sha"
 cp .cache/original.img dist/images/kolibri.img
 img=dist/images/kolibri.img
 mdir -i "$img" ::
@@ -47,7 +63,7 @@ fi
 mdir -i "$img" ::/NUOS
 # NetSurf Edition: preserve the upstream CD boot configuration and bundle the
 # actual native package, not the small online installer.
-fetch_verified "$base.iso" .cache/original.iso aa3a8ac25956eac90be90cf27084f80e16c03f133929f3ddbb1678c2022cadbf
+fetch_verified "$base.iso" .cache/original.iso "$iso_sha"
 netsurf_url=https://ftp.kolibrios.org/users/Leency/netsurf/netsurf.zip
 fetch "$netsurf_url" .cache/netsurf.zip
 sha256sum .cache/netsurf.zip > dist/images/netsurf-package.sha256
