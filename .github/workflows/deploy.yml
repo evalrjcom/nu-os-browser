@@ -2,23 +2,55 @@ name: Build and deploy NU-OS
 on:
   push:
     branches: [main]
+  # CHANGED v1.1.0: build and verify pull requests too; they never deploy (see deploy job `if`)
+  pull_request:
+    branches: [main]
   workflow_dispatch:
+# CHANGED v1.1.0: least privilege. Pages/OIDC write used to be granted to the whole workflow,
+# including the build job that runs downloaded content; it now exists only on the deploy job.
 permissions:
   contents: read
-  pages: write
-  id-token: write
+# CHANGED v1.1.0: PR runs are cancelled by newer pushes; deployments from main still queue
 concurrency:
-  group: pages
-  cancel-in-progress: false
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 jobs:
   build:
     runs-on: ubuntu-latest
+    timeout-minutes: 20   # CHANGED v1.1.0: a hung download can no longer burn the 6 h default
     steps:
-      - uses: actions/checkout@v4
+      # CHANGED v1.1.0: actions pinned to commit SHAs (tag in comment); tags are mutable
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - name: Install image tools
         run: sudo apt-get update && sudo apt-get install -y mtools jq xorriso p7zip-full
+      # CHANGED v1.1.0: cache the ~100 MB upstream KolibriOS files. Safe: build.sh re-verifies
+      # their SHA-256 before use. The key follows the pinned Kolibri version in build.sh.
+      - name: Read pinned KolibriOS version
+        id: kver
+        run: echo "v=$(sed -n 's/^version=//p' scripts/kolibri.pin | head -n1)" >> "$GITHUB_OUTPUT"
+      - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: |
+            .cache/original.img
+            .cache/original.iso
+          key: kolibri-${{ steps.kver.outputs.v }}
       - name: Assemble prebuilt bundle
+        env:
+          GITHUB_TOKEN: ${{ github.token }}   # CHANGED v1.1.0: avoids the 60/h anonymous api.github.com limit on shared runners
         run: bash scripts/build.sh
+      - name: Verify bundle integrity
+        run: |
+          # CHANGED v1.1.0: nothing previously re-checked the published digests
+          (cd dist && sha256sum -c SHA256SUMS)
+          python3 - <<'PY'
+          import hashlib, json
+          from pathlib import Path
+          m = json.loads(Path('dist/images/manifest.json').read_text())
+          h = lambda p: hashlib.sha256(Path(p).read_bytes()).hexdigest()
+          assert m['sha256'] == h('dist/images/kolibri.iso'), 'manifest ISO digest mismatch'
+          assert m['floppy_sha256'] == h('dist/images/kolibri.img'), 'manifest floppy digest mismatch'
+          print('manifest OK, version', m['nuos'])
+          PY
       - name: Check launcher JavaScript and local HTTP
         run: |
           python3 - <<'PY'
@@ -31,40 +63,52 @@ jobs:
           python3 -m http.server 8000 --directory dist > /tmp/nu-os-http.log 2>&1 &
           server=$!
           trap 'kill "$server" || true' EXIT
-          sleep 2
+          # CHANGED v1.1.0: poll instead of a fixed `sleep 2` (flaky on slow runners)
+          for i in $(seq 1 20); do curl -fsS http://localhost:8000/index.html > /dev/null 2>&1 && break; sleep 0.5; done
           curl -fsS http://localhost:8000/index.html > /dev/null
           curl -fsSI http://localhost:8000/runtime/v86.wasm | grep -i 'content-type: application/wasm'
           curl -fsS http://localhost:8000/images/manifest.json
+      # CHANGED v1.1.0: short retention for the large duplicate artifacts (they are also inside the bundle)
       - name: Publish NetSurf Live CD ISO
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: nu-os-netsurf-iso
           path: dist/images/kolibri.iso
+          retention-days: 14
           if-no-files-found: error
       - name: Publish standalone customized disk image
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: nu-os-kolibri-img
           path: dist/images/kolibri.img
+          retention-days: 14
           if-no-files-found: error
       - name: Publish complete offline launcher bundle
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: nu-os-browser-bundle
           path: dist/
           include-hidden-files: true
+          retention-days: 14
           if-no-files-found: error
-      - uses: actions/upload-pages-artifact@v3
+      - uses: actions/upload-pages-artifact@56afc609e74202658d3ffba0e8f6dda462b719fa # v3
+        if: github.event_name != 'pull_request'
         with:
           path: dist
   deploy:
+    # CHANGED v1.1.0: pull requests build but never publish to Pages
+    if: github.event_name != 'pull_request'
     needs: build
     runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      pages: write
+      id-token: write
     environment:
       name: github-pages
       url: ${{ steps.deployment.outputs.page_url }}
     steps:
-      - uses: actions/configure-pages@v5
+      - uses: actions/configure-pages@983d7736d9b0ae728b81ab479565c72886d7745b # v5
       - name: Deploy
         id: deployment
-        uses: actions/deploy-pages@v4
+        uses: actions/deploy-pages@d6db90164ac5ed86f2b6aed7e0febac5b3c0c03e # v4

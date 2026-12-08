@@ -1,0 +1,6 @@
+# Pinned upstream KolibriOS nightly. Upstream DELETES old nightlies (9262 vanished and broke CI),
+# so re-pin when the build 404s: set `version` to the current one from https://www.kolibrios.org/en/download
+# Leave the hashes empty to take them from upstream sha256sums.txt (build prints them); commit them to enforce.
+version=0.7.7.0-9272-g275c7e28
+img_sha256=fbc2241819e4e0535ee5c6a8fea7153eaa6f007c9997d4335c35260710c52df1
+iso_sha256=b3d3a8f8357f26424cf4371175ffa2481d062d20a1ddfeaa3bd5d225a7700e9e

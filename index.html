@@ -3,21 +3,28 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
+<!-- CHANGED v1.1.0: no Referer leaks to third-party relays/links -->
+<meta name="referrer" content="no-referrer">
 <title>NU-OS Browser</title>
 <style>
 :root{color-scheme:dark;font:15px system-ui;background:#10151c;color:#e5eaf0}*{box-sizing:border-box}body{margin:0}header,main{max-width:1200px;margin:auto;padding:18px}header{border-bottom:1px solid #35404d}h1{font-size:24px;margin:0}h2{font-size:16px}small,p{color:#aab8c7}button,input,select{font:inherit;padding:8px;background:#202b38;color:inherit;border:1px solid #465467;border-radius:6px;max-width:100%}button{cursor:pointer}button:disabled{opacity:.45;cursor:default}.bar{display:flex;flex-wrap:wrap;align-items:center;gap:8px;margin:12px 0}.panel{border:1px solid #35404d;border-radius:10px;padding:14px;margin-bottom:14px}#viewport{overflow:auto;background:#000;min-height:240px;padding:8px}#screen{width:max-content;min-width:1px}#screen>div{white-space:pre;font:14px monospace;line-height:14px}canvas{display:none;image-rendering:pixelated}pre{white-space:pre-wrap;overflow:auto;max-height:240px;overflow-wrap:anywhere;font:12px monospace}#hex{white-space:pre;overflow-wrap:normal}label{display:inline-flex;gap:6px;align-items:center;flex-wrap:wrap}#expected{width:min(100%,580px)}#viewport:fullscreen{display:flex;align-items:center;justify-content:center}a{color:#92c5ff}
+/* CHANGED v1.1.0: visible keyboard focus (accessibility) */
+button:focus-visible,input:focus-visible,select:focus-visible,a:focus-visible{outline:2px solid #92c5ff;outline-offset:2px}
 </style>
 <script src="./runtime/libv86.js"></script>
 </head>
 <body>
-<header><h1>NU-OS Browser</h1><small>KolibriOS + NetSurf / x86 virtual workstation</small></header>
+<!-- CHANGED v1.1.0: __NUOS_VERSION__ is replaced by scripts/build.sh from the VERSION file -->
+<header><h1>NU-OS Browser <small id="ver">v__NUOS_VERSION__</small></h1><small>KolibriOS + NetSurf / x86 virtual workstation</small></header>
 <main>
 <section class="panel">
 <div class="bar">
 <label>Media <select id="kind"><option value="fda">Floppy IMG</option><option value="cdrom" selected>NetSurf Live CD ISO</option><option value="hda">Hard disk RAW</option></select></label>
-<label>Local image <input type="file" id="media" accept=".img,.iso,.raw,.bin"></label>
+<label>Local image <input type="file" id="media" accept=".img,.ima,.flp,.vfd,.iso,.raw,.bin"></label>
 <button id="default">Boot bundled KolibriOS</button>
 <a href="./images/kolibri.iso" download="nu-os-netsurf.iso">Download NetSurf ISO</a>
+<!-- CHANGED v1.1.0: the build already publishes the floppy; expose it -->
+<a href="./images/kolibri.img" download="nu-os-floppy.img">Download floppy IMG</a>
 <button id="boot">Boot / replace VM</button>
 <button id="reset" data-vm>Reset</button><button id="pause" data-vm>Pause / resume</button>
 </div>
@@ -28,63 +35,230 @@
 </section>
 <section class="panel"><h2>Image inspection</h2><p>Files remain in your browser. A matching digest establishes equality to the reference, not trust in the reference.</p>
 <div class="bar"><button id="inspect">Inspect selected media</button><input id="expected" placeholder="Optional trusted SHA-256 (64 hex characters)" aria-label="Expected SHA-256"></div><pre id="digest"></pre><pre id="hex"></pre></section>
-<section class="panel"><h2>Network</h2><p id="network"></p><div class="bar"><label>Networking <select id="netmode"><option value="default" selected>Default (public relay)</option><option value="relay">Relay</option><option value="wisp">WISP</option><option value="fetch">Fetch</option><option value="offline">Offline</option><option value="custom">Custom</option></select></label><label>Endpoint <input id="relay" type="text" value="wss://relay.widgetry.org/"></label><button id="applynet">Apply &amp; reboot</button></div><p id="traffic">RX: 0 bytes | TX: 0 bytes</p><p>Presets match upstream copy.sh/v86 public relay and WISP. Public proxies can see traffic metadata and may be unavailable. Changing modes reboots the VM and discards unsaved work. Guest DHCP and driver support are required.</p></section>
+<!-- CHANGED v1.1.0: the default really is a third-party relay; say so (the README claimed "offline by default") -->
+<section class="panel"><h2>Network</h2><p id="network"></p><div class="bar"><label>Networking <select id="netmode"><option value="default" selected>Default (public relay)</option><option value="relay">Relay</option><option value="wisp">WISP</option><option value="fetch">Fetch</option><option value="offline">Offline</option><option value="custom">Custom</option></select></label><label>Endpoint <input id="relay" type="text" value="wss://relay.widgetry.org/"></label><button id="applynet">Apply &amp; reboot</button></div><p id="traffic">RX: 0 bytes | TX: 0 bytes</p><p>Default, Relay and WISP send all guest network traffic through a third-party server that can see destinations and metadata; choose Offline to disable networking. Fetch is limited to CORS-enabled sites. Do not enter credentials in the guest over a public relay. Changing modes reboots the VM and discards unsaved work. Guest DHCP and driver support are required.</p></section>
 <section class="panel"><h2>Launcher / serial COM1</h2><button id="clear">Clear log</button><pre id="log" aria-label="Console log"></pre><small>Guest output appears only if software writes to COM1.</small></section>
 </main>
 <script>
 "use strict";
 const $=id=>document.getElementById(id);
-let vm=null, ready=false, busy=false, running=false, manifest=null;
-const cap=192*1024*1024;
-function log(s){const el=$("log");el.textContent=(el.textContent+s).slice(-65536);el.scrollTop=el.scrollHeight;}
+let vm=null, ready=false, busy=false, running=false, manifest=null, readyTimer=0;
+const cap=192*1024*1024;           // max image size (must match the build's 192M check)
+const FLOPPY_MAX=2949120;          // 2.88 MB, largest standard floppy
+const STALL_MS=30000;              // abort a download that delivers no bytes for this long
+const READY_MS=60000;              // warn if the emulator never reports ready
+const HEX64=/^[a-f0-9]{64}$/;
+
+// CHANGED v1.1.0: log()/traffic() were touching the DOM once per serial byte / packet
+// (layout thrash on chatty guests). Buffer and flush at most every 100 ms; setTimeout
+// (not rAF) so a background tab still drains the buffer, which is also size-capped.
+let logBuf="", flushTimer=0, rx=0, tx=0;
+function flush(){
+  flushTimer=0;
+  if(logBuf){const el=$("log");el.textContent=(el.textContent+logBuf).slice(-65536);logBuf="";el.scrollTop=el.scrollHeight;}
+  $("traffic").textContent="RX: "+rx.toLocaleString()+" bytes | TX: "+tx.toLocaleString()+" bytes";
+}
+function schedule(){if(!flushTimer)flushTimer=setTimeout(flush,100);}
+function log(s){logBuf=(logBuf+s).slice(-65536);schedule();}
+function traffic(){schedule();}
 function status(s){$("status").textContent=s;log("\n"+s+"\n");}
-function controls(){document.querySelectorAll("[data-vm]").forEach(el=>el.disabled=!ready||busy);$("boot").disabled=busy;}
-async function action(fn){if(busy)return;busy=true;controls();try{await fn();}catch(e){status("Error: "+e.message);}finally{busy=false;controls();}}
-async function getManifest(){if(!manifest){const r=await fetch("./images/manifest.json",{cache:"no-store"});if(!r.ok)throw Error("Image manifest unavailable (HTTP "+r.status+"). Open the deployed Pages site or serve the complete build artifact, not the source HTML alone.");manifest=await r.json();}return manifest;}
-async function mediaBytes(){const file=$("media").files[0];if(file){if(file.size>cap)throw Error("Image exceeds 192 MiB");return file.arrayBuffer();}const m=await getManifest();if($("kind").value!==m.kind)throw Error("Select a local image for this media type");const r=await fetch("./images/kolibri."+ (m.kind==="cdrom"?"iso":"img"));if(!r.ok)throw Error("Bundled image unavailable: "+r.status);const b=await r.arrayBuffer();if(b.byteLength>cap)throw Error("Image exceeds limit");return b;}
+function controls(){
+  document.querySelectorAll("[data-vm]").forEach(el=>el.disabled=!ready||busy);
+  // CHANGED v1.1.0: these could be clicked mid-operation and silently ignored
+  $("boot").disabled=busy;$("default").disabled=busy;$("applynet").disabled=busy;
+}
+// CHANGED v1.1.0: tell the user when a click is ignored instead of failing silently
+async function action(fn){
+  if(busy){status("Busy: wait for the current operation to finish");return;}
+  busy=true;controls();
+  try{await fn();}catch(e){status("Error: "+(e&&e.message||e));}finally{busy=false;controls();}
+}
+
+// CHANGED v1.1.0: manifest is validated (was trusted blindly) so a bad deploy gives a clear error
+async function getManifest(){
+  if(manifest)return manifest;
+  const r=await fetch("./images/manifest.json",{cache:"no-store"});
+  if(!r.ok)throw Error("Image manifest unavailable (HTTP "+r.status+"). Open the deployed Pages site or serve the complete build artifact, not the source HTML alone.");
+  const m=await r.json();
+  if(!m||!["cdrom","fda"].includes(m.kind)||!HEX64.test(m.sha256)||(m.floppy_sha256!==undefined&&!HEX64.test(m.floppy_sha256)))
+    throw Error("Image manifest is malformed");
+  return manifest=m;
+}
+// CHANGED v1.1.0: the floppy built by build.sh (floppy_sha256) was published but could never
+// be booted from the launcher; map each media kind to its bundled file + reference digest.
+function bundled(m,kind){
+  if(kind==="cdrom")return{file:"kolibri.iso",sha:m.sha256};
+  if(kind==="fda"&&m.floppy_sha256)return{file:"kolibri.img",sha:m.floppy_sha256};
+  return null;
+}
+// CHANGED v1.1.0: streaming download with progress, a hard size cap that does not trust
+// Content-Length, and a stall watchdog (previously: no timeout, whole body buffered blindly).
+async function fetchBuffer(url,label){
+  const ac=new AbortController();let timer=0,stalled=false,tooBig=false;
+  const arm=()=>{clearTimeout(timer);timer=setTimeout(()=>{stalled=true;ac.abort();},STALL_MS);};
+  const limit=()=>Error(label+" exceeds the "+cap/1048576+" MiB limit");
+  arm();
+  try{
+    const r=await fetch(url,{signal:ac.signal});
+    if(!r.ok)throw Error(label+" unavailable (HTTP "+r.status+")");
+    const len=Number(r.headers.get("content-length"))||0;
+    if(len>cap)throw limit();
+    if(!r.body||!r.body.getReader){const b=await r.arrayBuffer();if(b.byteLength>cap)throw limit();return b;}
+    const rd=r.body.getReader(),chunks=[];let got=0,shown=0;
+    for(;;){
+      const{done,value}=await rd.read();
+      if(done)break;
+      arm();got+=value.byteLength;
+      if(got>cap){tooBig=true;ac.abort();throw limit();}
+      chunks.push(value);
+      const now=performance.now();
+      if(now-shown>250){shown=now;$("status").textContent="Downloading "+label+": "+(got/1048576).toFixed(1)+(len?" / "+(len/1048576).toFixed(1):"")+" MiB";}
+    }
+    // Blob avoids holding chunks + a second full-size Uint8Array in the JS heap
+    return await new Blob(chunks).arrayBuffer();
+  }catch(e){
+    if(stalled)throw Error(label+" download stalled (no data for "+STALL_MS/1000+" s)");
+    if(tooBig)throw limit();
+    throw e;
+  }finally{clearTimeout(timer);}
+}
+// Returns {buf, ref}: image bytes and the reference digest ("" for a local file).
+async function mediaBytes(){
+  const file=$("media").files[0],kind=$("kind").value;
+  if(file){
+    if(file.size===0)throw Error("Selected file is empty");
+    if(file.size>cap)throw Error("Image exceeds "+cap/1048576+" MiB");
+    // CHANGED v1.1.0: reject a non-floppy file chosen as floppy (v86 only knows standard sizes)
+    if(kind==="fda"&&file.size>FLOPPY_MAX)throw Error("File is too large for a floppy; choose CD-ROM or Hard disk media");
+    return{buf:await file.arrayBuffer(),ref:""};
+  }
+  const m=await getManifest(),b=bundled(m,kind);
+  if(!b)throw Error("No bundled image for this media type; select a local image");
+  // CHANGED v1.1.0: ?v=<digest> busts the HTTP cache after a redeploy. Previously a cached
+  // old ISO plus the fresh (no-store) manifest produced "Image digest mismatch" until a hard refresh.
+  const buf=await fetchBuffer("./images/"+b.file+"?v="+b.sha.slice(0,16),b.file);
+  return{buf,ref:b.sha};
+}
 async function sha(b){if(!crypto.subtle)throw Error("Use HTTPS or localhost for Web Crypto");return Array.from(new Uint8Array(await crypto.subtle.digest("SHA-256",b)),x=>x.toString(16).padStart(2,"0")).join("");}
-async function inspect(b){const hash=await sha(b), u=new Uint8Array(b), expected=$("expected").value.trim().toLowerCase()||(!$("media").files.length?(await getManifest()).sha256:"");if(expected&&!/^[a-f0-9]{64}$/.test(expected))throw Error("Invalid expected digest");const result=expected?(expected===hash?"MATCH":"MISMATCH"):"No reference supplied";$("digest").textContent=b.byteLength+" bytes\nSHA-256: "+hash+"\n"+result+"\nBoot signature: "+(u[510]===85&&u[511]===170?"55 AA present":"not present")+"\nISO PVD signature: "+(String.fromCharCode(...u.slice(32769,32774))==="CD001"?"CD001 present":"not present");let rows=[];for(let i=0;i<Math.min(512,u.length);i+=16){const a=Array.from(u.slice(i,i+16));rows.push(i.toString(16).padStart(8,"0")+"  "+a.map(x=>x.toString(16).padStart(2,"0")).join(" ").padEnd(47)+"  "+a.map(x=>x>=32&&x<127?String.fromCharCode(x):".").join(""));}$("hex").textContent=rows.join("\n");return !expected||expected===hash;}
+async function inspect(b,ref){
+  const hash=await sha(b),u=new Uint8Array(b);
+  const expected=$("expected").value.trim().toLowerCase()||ref;
+  if(expected&&!HEX64.test(expected))throw Error("Invalid expected digest");
+  const result=expected?(expected===hash?"MATCH":"MISMATCH"):"No reference supplied";
+  $("digest").textContent=b.byteLength+" bytes\nSHA-256: "+hash+"\n"+result+"\nBoot signature: "+(u[510]===85&&u[511]===170?"55 AA present":"not present")+"\nISO PVD signature: "+(String.fromCharCode(...u.slice(32769,32774))==="CD001"?"CD001 present":"not present");
+  const rows=[];
+  for(let i=0;i<Math.min(512,u.length);i+=16){const a=Array.from(u.slice(i,i+16));rows.push(i.toString(16).padStart(8,"0")+"  "+a.map(x=>x.toString(16).padStart(2,"0")).join(" ").padEnd(47)+"  "+a.map(x=>x>=32&&x<127?String.fromCharCode(x):".").join(""));}
+  $("hex").textContent=rows.join("\n");
+  return !expected||expected===hash;
+}
 const presets={default:"wss://relay.widgetry.org/",relay:"wss://relay.widgetry.org/",wisp:"wisps://wisp.mercurywork.shop/v86/",fetch:"fetch",offline:""};
-let rx=0,tx=0;
-function traffic(){ $("traffic").textContent="RX: "+rx.toLocaleString()+" bytes | TX: "+tx.toLocaleString()+" bytes"; }
-function net(){ $("network").textContent="Host: "+(navigator.onLine?"online":"offline")+" | "+(vm?vm.networkLabel+" | guest connectivity unverified":"VM not booted");}
+function net(){$("network").textContent="Host: "+(navigator.onLine?"online":"offline")+" | "+(vm?vm.networkLabel+" | guest connectivity unverified":"VM not booted");}
 $("netmode").onchange=()=>{const mode=$("netmode").value;if(mode!=="custom")$("relay").value=presets[mode];};
 $("relay").oninput=()=>{$("netmode").value="custom";};
 $("applynet").onclick=()=>{if(!vm||confirm("Reboot to apply networking? Unsaved guest changes will be lost."))$("boot").click();};
-function download(b,name){const url=URL.createObjectURL(new Blob([b]));const a=document.createElement("a");a.href=url;a.download=name;a.click();setTimeout(()=>URL.revokeObjectURL(url),30000);}
-$("inspect").onclick=()=>action(async()=>inspect(await mediaBytes()));
-$("default").onclick=async()=>{await action(async()=>{$("media").value="";$("expected").value="";$("kind").value=(await getManifest()).kind;});if(!busy)$("boot").click();};
-$("media").onchange=()=>{$("expected").value="";const n=$("media").files[0]?.name.toLowerCase()||"";if(n.endsWith(".iso"))$("kind").value="cdrom";else if(n.endsWith(".raw"))$("kind").value="hda";};
+// CHANGED v1.1.0: anchor is attached to the DOM before click() (older Firefox ignores detached anchors)
+function download(b,name){const url=URL.createObjectURL(new Blob([b]));const a=document.createElement("a");a.href=url;a.download=name;a.hidden=true;document.body.append(a);a.click();a.remove();setTimeout(()=>URL.revokeObjectURL(url),30000);}
+$("inspect").onclick=()=>action(async()=>{const{buf,ref}=await mediaBytes();await inspect(buf,ref);});
+$("default").onclick=async()=>{
+  // CHANGED v1.1.0: only boot if the manifest loaded; previously a failed manifest produced two stacked errors
+  let ok=false;
+  await action(async()=>{$("media").value="";$("expected").value="";$("kind").value=(await getManifest()).kind;ok=true;});
+  if(ok)$("boot").click();
+};
+// CHANGED v1.1.0: .img was never mapped (a stale CD-ROM selection stayed selected and booted the
+// floppy as a CD); also map by size, and .ima/.flp/.vfd.
+$("media").onchange=()=>{
+  $("expected").value="";
+  const f=$("media").files[0];if(!f)return;
+  const n=f.name.toLowerCase();
+  if(n.endsWith(".iso"))$("kind").value="cdrom";
+  else if(n.endsWith(".raw"))$("kind").value="hda";
+  else if(/\.(img|ima|flp|vfd)$/.test(n))$("kind").value=f.size<=FLOPPY_MAX?"fda":"hda";
+};
+// CHANGED v1.1.0: relay validation extracted; also rejects control characters
+function validateRelay(relay){
+  if(!relay||relay==="fetch"||relay==="inbrowser")return;
+  if(/[\u0000-\u001f\u007f\s]/.test(relay))throw Error("Invalid endpoint");
+  const u=new URL(relay);
+  if(!["wss:","wisps:"].includes(u.protocol)||!u.hostname||u.username||u.password)throw Error("Use a credential-free wss:// or wisps:// endpoint");
+}
 $("boot").onclick=()=>action(async()=>{
- const b=await mediaBytes();if(!await inspect(b))throw Error("Image digest mismatch; boot blocked");
- const relay=$("relay").value.trim();if(relay&&relay!=="fetch"&&relay!=="inbrowser"){const u=new URL(relay);if(!["wss:","wisps:"].includes(u.protocol)||!u.hostname||u.username||u.password)throw Error("Use a credential-free wss:// or wisps:// endpoint");}
- const C=window.V86||window.V86Starter;if(!C)throw Error("v86 runtime failed to load");
- if(vm){ready=false;await vm.destroy();vm=null;}
- $("screen").replaceChildren(document.createElement("div"),document.createElement("canvas"));
- const kind=$("kind").value;
- const options={wasm_path:"./runtime/v86.wasm",memory_size:64*1024*1024,vga_memory_size:8*1024*1024,screen_container:$("screen"),bios:{url:"./runtime/seabios.bin"},vga_bios:{url:"./runtime/vgabios.bin"},autostart:false,boot_order:{fda:0x213,cdrom:0x123,hda:0x132}[kind],[kind]:{buffer:b}};
- if(relay)options.net_device={type:"ne2k",relay_url:relay};
- rx=0;tx=0;traffic();
- vm=new C(options);vm.networkLabel=relay||"Offline";net();
- const current=vm;status("Initializing emulator...");
- const count=(direction,data)=>{if(current!==vm)return;const n=data?.byteLength??data?.length??0;if(direction==="rx")rx+=n;else tx+=n;traffic();};
- current.add_listener("net0-send",data=>count("tx",data));
- if(current.emulator_bus?.register)current.emulator_bus.register("net0-receive",data=>count("rx",data));
- current.add_listener("serial0-output-byte",byte=>{if(current===vm)log(String.fromCharCode(byte));});
- current.add_listener("emulator-ready",async()=>{if(current!==vm)return;try{ready=true;current.screen_set_scale(Number($("scale").value),Number($("scale").value));await current.run();running=true;status("VM running");}catch(e){status(e.message);}controls();});
- current.add_listener("emulator-started",()=>{if(current===vm)running=true;});
- current.add_listener("emulator-stopped",()=>{if(current===vm)running=false;});
+  const relay=$("relay").value.trim();
+  validateRelay(relay);                       // CHANGED v1.1.0: fail before a 128 MiB download, not after
+  const C=window.V86||window.V86Starter;if(!C)throw Error("v86 runtime failed to load");
+  const{buf:b,ref}=await mediaBytes();
+  if(!await inspect(b,ref))throw Error("Image digest mismatch; boot blocked");
+  clearTimeout(readyTimer);
+  if(vm){
+    ready=false;const old=vm;vm=null;
+    // CHANGED v1.1.0: a failing destroy() used to leave a half-torn-down VM referenced forever
+    try{await old.destroy();}catch(e){log("\ndestroy failed: "+e+"\n");}
+  }
+  $("screen").replaceChildren(document.createElement("div"),document.createElement("canvas"));
+  const kind=$("kind").value;
+  const options={wasm_path:"./runtime/v86.wasm",memory_size:64*1024*1024,vga_memory_size:8*1024*1024,screen_container:$("screen"),bios:{url:"./runtime/seabios.bin"},vga_bios:{url:"./runtime/vgabios.bin"},autostart:false,boot_order:{fda:0x213,cdrom:0x123,hda:0x132}[kind],[kind]:{buffer:b}};
+  if(relay)options.net_device={type:"ne2k",relay_url:relay};
+  rx=0;tx=0;traffic();running=false;
+  const current=new C(options);vm=current;current.networkLabel=relay||"Offline";net();
+  status("Initializing emulator...");
+  // CHANGED v1.1.0: RX was always 0 because "net0-receive" is not an event in this v86 build
+  // (verified against libv86.js 0.5.494+g3d290f2). v86 emits eth-receive-end/eth-transmit-end
+  // with [byteCount]; those also replace the per-packet net0-send listener.
+  const bytes=a=>Array.isArray(a)?(a[0]|0):(Number(a)||0);
+  current.add_listener("eth-transmit-end",a=>{if(current===vm){tx+=bytes(a);traffic();}});
+  current.add_listener("eth-receive-end",a=>{if(current===vm){rx+=bytes(a);traffic();}});
+  current.add_listener("serial0-output-byte",byte=>{if(current===vm)log(String.fromCharCode(byte));});
+  current.add_listener("emulator-ready",async()=>{
+    if(current!==vm)return;
+    clearTimeout(readyTimer);
+    try{ready=true;current.screen_set_scale(Number($("scale").value),Number($("scale").value));await current.run();running=true;status("VM running");}
+    catch(e){status("Error: "+(e&&e.message||e));}
+    controls();
+  });
+  current.add_listener("emulator-started",()=>{if(current===vm)running=true;});
+  current.add_listener("emulator-stopped",()=>{if(current===vm)running=false;});
+  // CHANGED v1.1.0: a missing BIOS/WASM file used to leave "Initializing emulator..." forever
+  readyTimer=setTimeout(()=>{if(current===vm&&!ready)status("Emulator not ready after "+READY_MS/1000+" s: check that runtime/seabios.bin, vgabios.bin and v86.wasm load (browser Network tab).");},READY_MS);
 });
 $("reset").onclick=()=>action(async()=>{await vm.restart();status("Reset requested");});
 $("pause").onclick=()=>action(async()=>{if(running){await vm.stop();running=false;status("Paused");}else{await vm.run();running=true;status("Running");}});
 $("scale").onchange=()=>{if(ready)vm.screen_set_scale(Number($("scale").value),Number($("scale").value));};
 $("full").onclick=()=>action(async()=>{if(document.fullscreenElement)await document.exitFullscreen();else if($("viewport").requestFullscreen)await $("viewport").requestFullscreen();else throw Error("Fullscreen unavailable on this browser");});
-$("save").onclick=()=>action(async()=>{const was=running;await vm.stop();try{download(await vm.save_state(),"nu-os-state.bin");status("Snapshot saved");}finally{if(was)await vm.run();}});
-$("restore").onchange=()=>action(async()=>{const f=$("restore").files[0];if(!f)return;if(f.size>256*1024*1024)throw Error("Snapshot exceeds 256 MiB");if(!confirm("Restore a trusted snapshot from the same v86 build, memory settings and original disk?"))return;await vm.stop();await vm.restore_state(await f.arrayBuffer());await vm.run();status("Snapshot restored");$("restore").value="";});
-$("clear").onclick=()=>$("log").textContent="";
-window.addEventListener("online",net);window.addEventListener("offline",net);window.addEventListener("unhandledrejection",e=>status("Runtime error: "+String(e.reason)));net();controls();
+// CHANGED v1.1.0: snapshot name carries a timestamp (repeated saves overwrote/renamed "(1)")
+$("save").onclick=()=>action(async()=>{
+  const was=running;await vm.stop();
+  try{download(await vm.save_state(),"nu-os-state-"+new Date().toISOString().replace(/[:.]/g,"-")+".bin");status("Snapshot saved");}
+  finally{if(was){await vm.run();running=true;}}   // CHANGED v1.1.0: running flag now restored too
+});
+// CHANGED v1.1.0: (1) input is cleared on every path, so cancelling the confirm and re-picking the
+// same file works (the change event never re-fired before); (2) empty files rejected;
+// (3) after a FAILED restore the VM stays stopped instead of resuming undefined state.
+$("restore").onchange=()=>action(async()=>{
+  const inp=$("restore"),f=inp.files[0];
+  try{
+    if(!f)return;
+    if(f.size===0)throw Error("Snapshot file is empty");
+    if(f.size>256*1024*1024)throw Error("Snapshot exceeds 256 MiB");
+    if(!confirm("Restore a trusted snapshot from the same v86 build, memory settings and original disk?"))return;
+    await vm.stop();
+    try{await vm.restore_state(await f.arrayBuffer());}
+    catch(e){throw Error("Snapshot restore failed ("+(e&&e.message||e)+"); the VM is stopped. Use Boot / replace VM to recover.");}
+    await vm.run();running=true;status("Snapshot restored");
+  }finally{inp.value="";}
+});
+$("clear").onclick=()=>{logBuf="";$("log").textContent="";};
+window.addEventListener("online",net);window.addEventListener("offline",net);
+window.addEventListener("unhandledrejection",e=>status("Runtime error: "+String(e.reason)));
+net();controls();
 // Boot the packaged image by default; local media remain optional.
-window.addEventListener("load", async()=>{try{const m=await getManifest();$("kind").value=m.kind;$("boot").click();}catch(e){status("Bundled KolibriOS unavailable: "+e.message+". Check the build artifact or Pages deployment.");}});
+// CHANGED v1.1.0: honour the browser Data Saver flag; auto-downloading ~128 MiB on every visit is hostile on metered links.
+window.addEventListener("load",async()=>{
+  try{
+    const m=await getManifest();$("kind").value=m.kind;
+    if(navigator.connection&&navigator.connection.saveData){status("Data Saver is on: click \"Boot bundled KolibriOS\" to download the image.");return;}
+    $("boot").click();
+  }catch(e){status("Bundled KolibriOS unavailable: "+e.message+". Check the build artifact or Pages deployment.");}
+});
 </script>
 </body>
 </html>
