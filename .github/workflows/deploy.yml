@@ -1,7 +1,7 @@
 name: Build and deploy NU-OS
 on:
   push:
-    branches: [main]
+    branches: [main, 'audit/**']
   # CHANGED v1.1.0: build and verify pull requests too; they never deploy (see deploy job `if`)
   pull_request:
     branches: [main]
@@ -113,7 +113,7 @@ jobs:
           retention-days: 14
           if-no-files-found: error
       - uses: actions/upload-pages-artifact@56afc609e74202658d3ffba0e8f6dda462b719fa # v3
-        if: github.event_name != 'pull_request'
+        if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
         with:
           path: dist
   deploy:
