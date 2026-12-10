@@ -21,6 +21,11 @@ jobs:
     steps:
       # CHANGED v1.1.0: actions pinned to commit SHAs (tag in comment); tags are mutable
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      # AUDIT: run fast launcher and shell tests before expensive image downloads.
+      - name: Launcher regression tests
+        run: |
+          bash -n scripts/build.sh
+          node --test tests/launcher.test.cjs
       - name: Install image tools
         run: sudo apt-get update && sudo apt-get install -y mtools jq xorriso p7zip-full
       # CHANGED v1.1.0: cache the ~100 MB upstream KolibriOS files. Safe: build.sh re-verifies
@@ -33,7 +38,9 @@ jobs:
           path: |
             .cache/original.img
             .cache/original.iso
-          key: kolibri-${{ steps.kver.outputs.v }}
+            .cache/netsurf.zip
+          # AUDIT: key includes both checksum pin files so changed inputs cannot reuse stale cache entries.
+          key: upstream-${{ steps.kver.outputs.v }}-${{ hashFiles('scripts/kolibri.pin', 'scripts/netsurf.sha256') }}
       - name: Assemble prebuilt bundle
         env:
           GITHUB_TOKEN: ${{ github.token }}   # CHANGED v1.1.0: avoids the 60/h anonymous api.github.com limit on shared runners
@@ -69,6 +76,20 @@ jobs:
           curl -fsSI http://localhost:8000/runtime/v86.wasm | grep -i 'content-type: application/wasm'
           curl -fsS http://localhost:8000/images/manifest.json
       # CHANGED v1.1.0: short retention for the large duplicate artifacts (they are also inside the bundle)
+      - name: Install headless browser for emulator smoke test
+        run: |
+          npm install --no-save --package-lock=false --ignore-scripts playwright@1.56.1
+          npx playwright install --with-deps chromium
+      - name: Exercise real v86 startup and controls (offline)
+        run: node tests/browser-smoke.cjs
+      - name: Preserve browser smoke evidence
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: browser-smoke-evidence
+          path: test-results/
+          if-no-files-found: ignore
+          retention-days: 14
       - name: Publish NetSurf Live CD ISO
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
@@ -97,7 +118,7 @@ jobs:
           path: dist
   deploy:
     # CHANGED v1.1.0: pull requests build but never publish to Pages
-    if: github.event_name != 'pull_request'
+    if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
     needs: build
     runs-on: ubuntu-latest
     timeout-minutes: 10
