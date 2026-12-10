@@ -18,7 +18,7 @@ mkdir -p .cache dist/runtime dist/images
 # CHANGED v1.1.0: the pin moved to scripts/kolibri.pin (version + optional hashes) because upstream
 # rotates nightlies away; a hard-coded dead URL broke CI with a bare "curl 404"
 pin(){ awk -F= -v k="$1" '$1==k {print $2; exit}' scripts/kolibri.pin; }
-version=$(pin version); [[ -n $version ]] || die "scripts/kolibri.pin has no version"
+version=$(pin version); [[ $version =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+-[0-9]+-g[0-9a-f]+$ ]] || die "invalid KolibriOS version pin"
 dir="https://builds.kolibrios.org/ci/$version/en_US"
 base="$dir/kolibrios-$version-en_US"
 # CHANGED v1.1.0: connect/total timeouts (a hung server used to stall the job until the runner
@@ -32,8 +32,11 @@ fetch(){
 # download and verify. Lets CI cache the ~100 MB upstream files safely.
 fetch_verified(){
   if [[ -f "$2" ]] && echo "$3  $2" | sha256sum -c --status - 2>/dev/null; then echo "cached: $2"; return; fi
-  fetch "$1" "$2"
-  echo "$3  $2" | sha256sum -c -
+  # AUDIT: validate a temporary file before replacing any verified cache.
+  local tmp="$2.part"
+  fetch "$1" "$tmp"
+  echo "$3  $tmp" | sha256sum -c - || { rm -f "$tmp"; die "checksum mismatch: $1"; }
+  mv -f "$tmp" "$2"
 }
 # Expected digests: pinned in scripts/kolibri.pin, else (trust-on-first-use) upstream sha256sums.txt.
 img_sha=$(pin img_sha256); iso_sha=$(pin iso_sha256)
@@ -47,6 +50,7 @@ if [[ -z $img_sha || -z $iso_sha ]]; then
   echo "::warning title=KolibriOS unpinned::$msg"; echo "WARNING: $msg"
   [[ -n "${GITHUB_STEP_SUMMARY:-}" ]] && echo "**$msg**" >> "$GITHUB_STEP_SUMMARY" || true
 fi
+[[ $img_sha =~ ^[0-9a-f]{64}$ && $iso_sha =~ ^[0-9a-f]{64}$ ]] || die "invalid KolibriOS digest pin"
 fetch_verified "$base.img" .cache/original.img "$img_sha"
 cp .cache/original.img dist/images/kolibri.img
 img=dist/images/kolibri.img
@@ -65,14 +69,20 @@ mdir -i "$img" ::/NUOS
 # actual native package, not the small online installer.
 fetch_verified "$base.iso" .cache/original.iso "$iso_sha"
 netsurf_url=https://ftp.kolibrios.org/users/Leency/netsurf/netsurf.zip
-fetch "$netsurf_url" .cache/netsurf.zip
-sha256sum .cache/netsurf.zip > dist/images/netsurf-package.sha256
+# AUDIT: reuse only a digest-verified NetSurf archive.
+ns_pin=$(awk 'NF && $1 !~ /^#/ {print $1; exit}' scripts/netsurf.sha256 2>/dev/null || true)
+if [[ -n $ns_pin ]]; then
+  [[ $ns_pin =~ ^[0-9a-f]{64}$ ]] || die "invalid NetSurf digest pin"
+  fetch_verified "$netsurf_url" .cache/netsurf.zip "$ns_pin"
+else
+  fetch "$netsurf_url" .cache/netsurf.zip
+fi
+printf '%s  netsurf.zip\n' "$(sha256sum .cache/netsurf.zip | cut -d' ' -f1)" > dist/images/netsurf-package.sha256
 ns_sha=$(cut -d' ' -f1 dist/images/netsurf-package.sha256)
 # CHANGED v1.1.0: this URL is a mutable upstream file and was previously only RECORDED, never
 # checked, so the shipped executable could change silently between builds. Commit its digest to
 # scripts/netsurf.sha256 to enforce a pin; until then every build prints the digest to pin.
-if [[ -s scripts/netsurf.sha256 ]]; then
-  ns_pin=$(awk 'NF && $1 !~ /^#/ {print $1; exit}' scripts/netsurf.sha256)
+if [[ -n $ns_pin ]]; then
   [[ $ns_sha == "$ns_pin" ]] || die "netsurf.zip sha256 $ns_sha does not match scripts/netsurf.sha256 ($ns_pin); review the upstream change, then update the pin"
   echo "netsurf.zip matches pinned digest"
 else
@@ -143,6 +153,10 @@ grep -E 'El Torito boot img +:.*BIOS +y +fd1\.4' .cache/boot-report.txt
 rm -f .cache/verify-netsurf
 xorriso -osirrox on -indev "$iso" -extract /netsurf/netsurf .cache/verify-netsurf
 cmp .cache/netsurf-cd/netsurf .cache/verify-netsurf
+# AUDIT: verify all browser resources, not just the executable.
+rm -rf .cache/verify-netsurf-tree
+xorriso -osirrox on -indev "$iso" -extract /netsurf .cache/verify-netsurf-tree
+diff -qr .cache/netsurf-cd .cache/verify-netsurf-tree
 # Fail the build if the Joliet descriptor (type 2 + CD001) is missing.
 python3 - <<'PY'
 with open('dist/images/kolibri.iso','rb') as f:
@@ -153,6 +167,8 @@ with open('dist/images/kolibri.iso','rb') as f:
         if d[0]==2 and d[88:91] in (b'%/@',b'%/C',b'%/E'): break
     else: raise SystemExit('ISO has no Joliet descriptor')
 PY
+# AUDIT: resolve moving release tag before and after download; reject a mid-build rotation.
+fetch https://api.github.com/repos/copy/v86/commits/latest .cache/v86-before.json
 fetch https://api.github.com/repos/copy/v86/releases/tags/latest .cache/v86-release.json
 for f in libv86.js v86.wasm; do
   url=$(jq -er --arg f "$f" '.assets[] | select(.name==$f) | .browser_download_url' .cache/v86-release.json)
@@ -162,6 +178,7 @@ for f in libv86.js v86.wasm; do
 done
 fetch https://api.github.com/repos/copy/v86/commits/latest .cache/v86-commit.json
 commit=$(jq -er '.sha' .cache/v86-commit.json)
+[[ $commit == "$(jq -er '.sha' .cache/v86-before.json)" ]] || die "v86 latest tag changed during download; retry build"
 [[ $commit =~ ^[0-9a-f]{40}$ ]] || die "unexpected v86 commit id: $commit"
 for f in seabios.bin vgabios.bin; do
   fetch "https://raw.githubusercontent.com/copy/v86/$commit/bios/$f" "dist/runtime/$f"
@@ -184,8 +201,8 @@ KolibriOS $version (GPLv2): https://git.kolibrios.org/KolibriOS/kolibrios  build
 NetSurf package (see NetSurf/KolibriOS licences): $netsurf_url  sha256: $ns_sha
 v86 $commit (BSD-2-Clause, see runtime/LICENSE.v86): https://github.com/copy/v86
 SRC
-(cd dist && sha256sum index.html SOURCES.txt images/manifest.json runtime/* images/kolibri.img images/kolibri.iso > SHA256SUMS)
-test -z "$(find dist -type f -size +192M -print)"
+(cd dist && sha256sum index.html SOURCES.txt images/manifest.json images/netsurf-package.sha256 runtime/* images/kolibri.img images/kolibri.iso > SHA256SUMS)
+test -z "$(find dist -type f -size +201326592c -print)" || die "published asset exceeds 192 MiB"
 python3 - <<'PY'
 from pathlib import Path
 assert Path('dist/runtime/v86.wasm').read_bytes()[:4] == b'\x00asm'
