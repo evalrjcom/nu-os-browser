@@ -42,7 +42,7 @@ button:focus-visible,input:focus-visible,select:focus-visible,a:focus-visible{ou
 <script>
 "use strict";
 const $=id=>document.getElementById(id);
-let vm=null, ready=false, busy=false, running=false, manifest=null, readyTimer=0;
+let vm=null, ready=false, busy=false, running=false, manifest=null;
 const cap=192*1024*1024;           // max image size (must match the build's 192M check)
 const FLOPPY_MAX=2949120;          // 2.88 MB, largest standard floppy
 const STALL_MS=30000;              // abort a download that delivers no bytes for this long
@@ -65,7 +65,8 @@ function status(s){$("status").textContent=s;log("\n"+s+"\n");}
 function controls(){
   document.querySelectorAll("[data-vm]").forEach(el=>el.disabled=!ready||busy);
   // CHANGED v1.1.0: these could be clicked mid-operation and silently ignored
-  $("boot").disabled=busy;$("default").disabled=busy;$("applynet").disabled=busy;
+  // AUDIT: freeze selection and reference inputs throughout asynchronous operations.
+  for(const id of ["boot","default","applynet","kind","media","expected","relay","netmode","inspect"])$(id).disabled=busy;
 }
 // CHANGED v1.1.0: tell the user when a click is ignored instead of failing silently
 async function action(fn){
@@ -77,9 +78,11 @@ async function action(fn){
 // CHANGED v1.1.0: manifest is validated (was trusted blindly) so a bad deploy gives a clear error
 async function getManifest(){
   if(manifest)return manifest;
-  const r=await fetch("./images/manifest.json",{cache:"no-store"});
-  if(!r.ok)throw Error("Image manifest unavailable (HTTP "+r.status+"). Open the deployed Pages site or serve the complete build artifact, not the source HTML alone.");
-  const m=await r.json();
+  // AUDIT: manifest gets the same stall watchdog as media, with a 64 KiB cap.
+  const raw=await fetchBuffer("./images/manifest.json","Image manifest",65536,{cache:"no-store"});
+  let m;
+  try{m=JSON.parse(new TextDecoder().decode(raw));}
+  catch{throw Error("Image manifest is not valid JSON; serve the complete generated bundle.");}
   if(!m||!["cdrom","fda"].includes(m.kind)||!HEX64.test(m.sha256)||(m.floppy_sha256!==undefined&&!HEX64.test(m.floppy_sha256)))
     throw Error("Image manifest is malformed");
   return manifest=m;
@@ -87,34 +90,37 @@ async function getManifest(){
 // CHANGED v1.1.0: the floppy built by build.sh (floppy_sha256) was published but could never
 // be booted from the launcher; map each media kind to its bundled file + reference digest.
 function bundled(m,kind){
-  if(kind==="cdrom")return{file:"kolibri.iso",sha:m.sha256};
+  if(kind==="cdrom"&&m.kind==="cdrom")return{file:"kolibri.iso",sha:m.sha256};
+  // AUDIT: legacy floppy-only manifests use sha256 for their floppy.
+  if(kind==="fda"&&m.kind==="fda")return{file:"kolibri.img",sha:m.sha256};
   if(kind==="fda"&&m.floppy_sha256)return{file:"kolibri.img",sha:m.floppy_sha256};
   return null;
 }
 // CHANGED v1.1.0: streaming download with progress, a hard size cap that does not trust
 // Content-Length, and a stall watchdog (previously: no timeout, whole body buffered blindly).
-async function fetchBuffer(url,label){
+async function fetchBuffer(url,label,maxBytes=cap,options={}){
   const ac=new AbortController();let timer=0,stalled=false,tooBig=false;
   const arm=()=>{clearTimeout(timer);timer=setTimeout(()=>{stalled=true;ac.abort();},STALL_MS);};
-  const limit=()=>Error(label+" exceeds the "+cap/1048576+" MiB limit");
+  const limit=()=>Error(label+" exceeds the "+maxBytes+" byte limit");
   arm();
   try{
-    const r=await fetch(url,{signal:ac.signal});
+    const r=await fetch(url,{...options,signal:ac.signal});
     if(!r.ok)throw Error(label+" unavailable (HTTP "+r.status+")");
     const len=Number(r.headers.get("content-length"))||0;
-    if(len>cap)throw limit();
-    if(!r.body||!r.body.getReader){const b=await r.arrayBuffer();if(b.byteLength>cap)throw limit();return b;}
+    if(len>maxBytes){ac.abort();throw limit();}
+    if(!r.body||!r.body.getReader){const b=await r.arrayBuffer();if(b.byteLength>maxBytes)throw limit();if(!b.byteLength)throw Error(label+" is empty");return b;}
     const rd=r.body.getReader(),chunks=[];let got=0,shown=0;
     for(;;){
       const{done,value}=await rd.read();
       if(done)break;
       arm();got+=value.byteLength;
-      if(got>cap){tooBig=true;ac.abort();throw limit();}
+      if(got>maxBytes){tooBig=true;ac.abort();throw limit();}
       chunks.push(value);
       const now=performance.now();
       if(now-shown>250){shown=now;$("status").textContent="Downloading "+label+": "+(got/1048576).toFixed(1)+(len?" / "+(len/1048576).toFixed(1):"")+" MiB";}
     }
     // Blob avoids holding chunks + a second full-size Uint8Array in the JS heap
+    if(!got)throw Error(label+" is empty");
     return await new Blob(chunks).arrayBuffer();
   }catch(e){
     if(stalled)throw Error(label+" download stalled (no data for "+STALL_MS/1000+" s)");
@@ -123,8 +129,7 @@ async function fetchBuffer(url,label){
   }finally{clearTimeout(timer);}
 }
 // Returns {buf, ref}: image bytes and the reference digest ("" for a local file).
-async function mediaBytes(){
-  const file=$("media").files[0],kind=$("kind").value;
+async function mediaBytes(kind=$("kind").value,file=$("media").files[0]){
   if(file){
     if(file.size===0)throw Error("Selected file is empty");
     if(file.size>cap)throw Error("Image exceeds "+cap/1048576+" MiB");
@@ -140,16 +145,18 @@ async function mediaBytes(){
   return{buf,ref:b.sha};
 }
 async function sha(b){if(!crypto.subtle)throw Error("Use HTTPS or localhost for Web Crypto");return Array.from(new Uint8Array(await crypto.subtle.digest("SHA-256",b)),x=>x.toString(16).padStart(2,"0")).join("");}
-async function inspect(b,ref){
+async function inspect(b,ref,userExpected=$("expected").value){
   const hash=await sha(b),u=new Uint8Array(b);
-  const expected=$("expected").value.trim().toLowerCase()||ref;
+  // AUDIT: a supplied hash is an extra check, never a replacement for the bundle digest.
+  const expected=userExpected.trim().toLowerCase();
   if(expected&&!HEX64.test(expected))throw Error("Invalid expected digest");
-  const result=expected?(expected===hash?"MATCH":"MISMATCH"):"No reference supplied";
+  const verified=(!ref||ref===hash)&&(!expected||expected===hash);
+  const result=(ref||expected)?(verified?"MATCH":"MISMATCH"):"No reference supplied";
   $("digest").textContent=b.byteLength+" bytes\nSHA-256: "+hash+"\n"+result+"\nBoot signature: "+(u[510]===85&&u[511]===170?"55 AA present":"not present")+"\nISO PVD signature: "+(String.fromCharCode(...u.slice(32769,32774))==="CD001"?"CD001 present":"not present");
   const rows=[];
   for(let i=0;i<Math.min(512,u.length);i+=16){const a=Array.from(u.slice(i,i+16));rows.push(i.toString(16).padStart(8,"0")+"  "+a.map(x=>x.toString(16).padStart(2,"0")).join(" ").padEnd(47)+"  "+a.map(x=>x>=32&&x<127?String.fromCharCode(x):".").join(""));}
   $("hex").textContent=rows.join("\n");
-  return !expected||expected===hash;
+  return verified;
 }
 const presets={default:"wss://relay.widgetry.org/",relay:"wss://relay.widgetry.org/",wisp:"wisps://wisp.mercurywork.shop/v86/",fetch:"fetch",offline:""};
 function net(){$("network").textContent="Host: "+(navigator.onLine?"online":"offline")+" | "+(vm?vm.networkLabel+" | guest connectivity unverified":"VM not booted");}
@@ -186,16 +193,17 @@ $("boot").onclick=()=>action(async()=>{
   const relay=$("relay").value.trim();
   validateRelay(relay);                       // CHANGED v1.1.0: fail before a 128 MiB download, not after
   const C=window.V86||window.V86Starter;if(!C)throw Error("v86 runtime failed to load");
-  const{buf:b,ref}=await mediaBytes();
-  if(!await inspect(b,ref))throw Error("Image digest mismatch; boot blocked");
-  clearTimeout(readyTimer);
+  // AUDIT: capture all boot inputs before downloading; prevent media/type mismatch.
+  const kind=$("kind").value,file=$("media").files[0],expected=$("expected").value;
+  const{buf:b,ref}=await mediaBytes(kind,file);
+  if(!await inspect(b,ref,expected))throw Error("Image digest mismatch; boot blocked");
   if(vm){
-    ready=false;const old=vm;vm=null;
-    // CHANGED v1.1.0: a failing destroy() used to leave a half-torn-down VM referenced forever
-    try{await old.destroy();}catch(e){log("\ndestroy failed: "+e+"\n");}
+    ready=false;
+    // AUDIT: never start another emulator if the previous one failed to release adapters.
+    try{await vm.destroy();}catch(e){throw Error("Could not release previous VM; reload the page: "+e);}
+    vm=null;
   }
   $("screen").replaceChildren(document.createElement("div"),document.createElement("canvas"));
-  const kind=$("kind").value;
   const options={wasm_path:"./runtime/v86.wasm",memory_size:64*1024*1024,vga_memory_size:8*1024*1024,screen_container:$("screen"),bios:{url:"./runtime/seabios.bin"},vga_bios:{url:"./runtime/vgabios.bin"},autostart:false,boot_order:{fda:0x213,cdrom:0x123,hda:0x132}[kind],[kind]:{buffer:b}};
   if(relay)options.net_device={type:"ne2k",relay_url:relay};
   rx=0;tx=0;traffic();running=false;
@@ -204,23 +212,26 @@ $("boot").onclick=()=>action(async()=>{
   // CHANGED v1.1.0: RX was always 0 because "net0-receive" is not an event in this v86 build
   // (verified against libv86.js 0.5.494+g3d290f2). v86 emits eth-receive-end/eth-transmit-end
   // with [byteCount]; those also replace the per-packet net0-send listener.
-  const bytes=a=>Array.isArray(a)?(a[0]|0):(Number(a)||0);
+  const bytes=a=>{const n=Number(Array.isArray(a)||ArrayBuffer.isView(a)?a[0]:a);return Number.isSafeInteger(n)&&n>=0?n:0;};
   current.add_listener("eth-transmit-end",a=>{if(current===vm){tx+=bytes(a);traffic();}});
   current.add_listener("eth-receive-end",a=>{if(current===vm){rx+=bytes(a);traffic();}});
   current.add_listener("serial0-output-byte",byte=>{if(current===vm)log(String.fromCharCode(byte));});
-  current.add_listener("emulator-ready",async()=>{
-    if(current!==vm)return;
-    clearTimeout(readyTimer);
-    try{ready=true;current.screen_set_scale(Number($("scale").value),Number($("scale").value));await current.run();running=true;status("VM running");}
-    catch(e){status("Error: "+(e&&e.message||e));}
-    controls();
-  });
   current.add_listener("emulator-started",()=>{if(current===vm)running=true;});
   current.add_listener("emulator-stopped",()=>{if(current===vm)running=false;});
-  // CHANGED v1.1.0: a missing BIOS/WASM file used to leave "Initializing emulator..." forever
-  readyTimer=setTimeout(()=>{if(current===vm&&!ready)status("Emulator not ready after "+READY_MS/1000+" s: check that runtime/seabios.bin, vgabios.bin and v86.wasm load (browser Network tab).");},READY_MS);
+  // AUDIT: hold the operation lock until initialization succeeds or times out.
+  // Remove the listener on timeout, so a late event cannot start a failed VM.
+  await new Promise((resolve,reject)=>{
+    let settled=false;
+    const finish=(error)=>{if(settled)return;settled=true;clearTimeout(timer);current.remove_listener("emulator-ready",onReady);error?reject(error):resolve();};
+    const onReady=()=>finish();
+    const timer=setTimeout(()=>finish(Error("Emulator not ready after "+READY_MS/1000+" s. Check runtime assets; retry Boot or reload.")),READY_MS);
+    current.add_listener("emulator-ready",onReady);
+  });
+  current.screen_set_scale(Number($("scale").value),Number($("scale").value));
+  await current.run();
+  ready=true;running=true;status("VM running");
 });
-$("reset").onclick=()=>action(async()=>{await vm.restart();status("Reset requested");});
+$("reset").onclick=()=>action(async()=>{await vm.restart();if(!running){await vm.run();running=true;}status("Reset requested");});
 $("pause").onclick=()=>action(async()=>{if(running){await vm.stop();running=false;status("Paused");}else{await vm.run();running=true;status("Running");}});
 $("scale").onchange=()=>{if(ready)vm.screen_set_scale(Number($("scale").value),Number($("scale").value));};
 $("full").onclick=()=>action(async()=>{if(document.fullscreenElement)await document.exitFullscreen();else if($("viewport").requestFullscreen)await $("viewport").requestFullscreen();else throw Error("Fullscreen unavailable on this browser");});
@@ -253,11 +264,14 @@ net();controls();
 // Boot the packaged image by default; local media remain optional.
 // CHANGED v1.1.0: honour the browser Data Saver flag; auto-downloading ~128 MiB on every visit is hostile on metered links.
 window.addEventListener("load",async()=>{
-  try{
+  // AUDIT: startup manifest loading uses the same operation lock as manual boot.
+  let auto=false;
+  await action(async()=>{
     const m=await getManifest();$("kind").value=m.kind;
-    if(navigator.connection&&navigator.connection.saveData){status("Data Saver is on: click \"Boot bundled KolibriOS\" to download the image.");return;}
-    $("boot").click();
-  }catch(e){status("Bundled KolibriOS unavailable: "+e.message+". Check the build artifact or Pages deployment.");}
+    if(navigator.connection&&navigator.connection.saveData){status('Data Saver is on: click "Boot bundled KolibriOS" to download the image.');return;}
+    auto=true;
+  });
+  if(auto)$("boot").click();
 });
 </script>
 </body>
