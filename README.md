@@ -11,7 +11,7 @@ sudo apt install -y curl jq mtools xorriso p7zip-full python3 nodejs file
 bash scripts/build.sh
 python3 -m http.server 8000 --directory dist
 ```
-Open http://localhost:8000/ and click Boot. Build pins the official English KolibriOS image and checks its published SHA-256. v86 uses the upstream rolling release; its resolved revision and resulting hashes are recorded. Archive exact runtime files for reproducible snapshots.
+Open http://localhost:8000/; the NetSurf CD starts automatically unless Data Saver is active. Build pins the official English KolibriOS image and checks its published SHA-256. v86 uses the upstream rolling release; its resolved revision and resulting hashes are recorded. Archive exact runtime files for reproducible snapshots.
 
 ## Files
 - VERSION: single source of truth for the release version
@@ -54,10 +54,14 @@ v=$(sed -n 's/^version=//p' scripts/kolibri.pin)
 curl -fL "https://builds.kolibrios.org/ci/$v/en_US/kolibrios-$v-en_US.iso" -o original.iso
 sha256sum original.iso   # compare with iso_sha256 in scripts/kolibri.pin or upstream sha256sums.txt
 xorriso -indev original.iso -report_el_torito plain
-xorriso -indev original.iso -outdev custom.iso -joliet on -map overlay/NUOS /NUOS -boot_image any replay
+# Do not replay the hidden original CD boot image; use the verified floppy:
+xorriso -indev original.iso -outdev custom.iso -joliet on \
+  -map overlay/NUOS /NUOS -map dist/images/kolibri.img /nuosboot.img \
+  -boot_image any discard -boot_image any bin_path=/nuosboot.img \
+  -boot_image any cat_path=/nuosboot.cat -boot_image any emul_type=diskette
 xorriso -indev custom.iso -report_el_torito plain
 ```
-Use a new output filename. ISO files are read-only; if the CD boots an embedded RAM disk, edit the actual embedded image for autorun changes, preserving its boot records. Select CD-ROM and upload custom.iso. The build already bundles this ISO (manifest kind cdrom) and the floppy (manifest floppy_sha256); pick the media type in the launcher and use Boot bundled KolibriOS.
+Use a new output filename. ISO files are read-only; if the CD boots an embedded RAM disk, edit the actual embedded image for autorun changes, preserving its boot records. Select CD-ROM and upload custom.iso. The build already bundles this ISO (manifest kind cdrom) and the floppy (manifest floppy_sha256); pick the media type in the launcher and click Boot / replace VM. Boot bundled KolibriOS resets selection to the default CD.
 
 ## Deploy
 Settings > Pages > Build and deployment > GitHub Actions. Run Build and deploy NU-OS. Pull requests build and verify but never deploy. The target is https://evalrjcom.github.io/nu-os-browser/. Only dist is published.
@@ -73,4 +77,15 @@ The NetSurf package is downloaded from a mutable upstream URL. Each build prints
 - Serial log shows output only if guest writes COM1.
 - "Image digest mismatch" after a redeploy: fixed in v1.1.0 by digest-versioned image URLs; on older versions hard-refresh.
 - "Emulator not ready after 60 s": a runtime file (seabios.bin, vgabios.bin, v86.wasm) failed to load; check the Network tab.
-- CI checks JavaScript syntax, image assets and local HTTP MIME; manual browser boot and controls testing remain necessary.
+- CI checks JavaScript and shell syntax, launcher regressions, image assets, local HTTP MIME, and real Chromium initialization and control behavior. A successful smoke test does not establish that the KolibriOS desktop or NetSurf reached a usable state; manually test these and guest DHCP/HTTP/HTTPS.
+
+## Regression tests
+```sh
+node --test tests/launcher.test.cjs
+bash -n scripts/build.sh
+# Optional real browser test, after building dist:
+npm install --no-save --package-lock=false --ignore-scripts playwright@1.56.1
+npx playwright install chromium
+node tests/browser-smoke.cjs
+```
+The browser test selects Offline and saves screenshot evidence under test-results/. It does not depend on the public relay. The release remains v1.1.0 until the review changes pass CI and are merged.
